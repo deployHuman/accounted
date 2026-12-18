@@ -1,4 +1,4 @@
-name: Build and Push Docker Image
+name: Build Booking Candidate Image
 
 # Builds each platform on its own native runner, then stitches the two into one
 # manifest list.
@@ -16,24 +16,20 @@ name: Build and Push Docker Image
 # because the digest consumers actually resolve is the manifest list's, not
 # either platform's.
 #
-# workflow_dispatch is deliberate: it makes this runnable from a branch before
-# merge. On a non-default branch the is_default_branch guard below disables the
-# `latest` tag, so a dispatch run publishes only the immutable commit-sha tag and
-# cannot move what production pulls.
+# Use the existing default-branch workflow path for registration, but run this
+# revision only by manual dispatch on the fork's candidate branch.
 
 on:
-  push:
-    branches: [main]
-    tags: ['v*.*.*']
   workflow_dispatch: {}
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: erp-mafia/gnubok
+  IMAGE_NAME: deployhuman/gnubok
 
 jobs:
   build:
     name: Build ${{ matrix.platform }}
+    if: github.repository == 'deployHuman/accounted' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/booking/voucher-saldo-history-candidate'
     runs-on: ${{ matrix.runner }}
     strategy:
       # Publishing one architecture and silently dropping the other is worse
@@ -118,9 +114,7 @@ jobs:
           # platform, so a shared tag would leave the two jobs racing to
           # overwrite a cache manifest describing layers the other cannot use.
           #
-          # A stable cache tag is safe here: this workflow runs only on main,
-          # on v*.*.* tags (cut from main), and on manual dispatch, so there is
-          # no untrusted ref that could poison the layers.
+          # Cache writes come only from manual dispatches on the fork candidate branch.
           #
           # image-manifest=true,oci-mediatypes=true is required by GHCR, which
           # rejects buildkit's default cache manifest media type.
@@ -144,8 +138,8 @@ jobs:
         # run` against the manifest list resolves the runner's own platform, so
         # a merge-job check would silently exempt arm64. And it lands BEFORE any
         # tag exists, so a folded sentinel fails the matrix (fail-fast) and
-        # `merge` never runs: `latest` cannot move onto a build whose flags can
-        # no longer be configured. The digest image pushed above stays untagged
+        # `merge` never runs: the candidate tag cannot point to a build whose flags
+        # can no longer be configured. The digest image pushed above stays untagged
         # and unreferenced.
         #
         # check:guards catches the source pattern on every PR; this is the
@@ -183,7 +177,7 @@ jobs:
         #
         # Per platform and before `merge` for the same reasons as the sentinel
         # check above: each architecture boots on its own hardware, and a
-        # failure here stops `latest` from moving onto an image that cannot
+        # failure here stops the candidate tag from pointing to an image that cannot
         # start.
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
@@ -211,6 +205,7 @@ jobs:
 
   merge:
     name: Merge, sign and scan
+    if: github.repository == 'deployHuman/accounted' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/booking/voucher-saldo-history-candidate'
     runs-on: ubuntu-latest
     needs: build
     permissions:
@@ -244,16 +239,9 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          # On main: push `latest` + commit-sha tags.
-          # On v*.*.* tags: push semver tags (1.2.3, 1.2, 1) for production pinning.
-          # A workflow_dispatch run from a branch gets the sha tag only, because
-          # is_default_branch gates `latest`.
-          tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=sha,prefix=
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
+          # The tag matches the short source SHA; deploy pins the manifest digest too.
+          flavor: latest=false
+          tags: type=sha,prefix=
 
       - name: Create and push manifest list
         working-directory: /tmp/digests
@@ -316,14 +304,8 @@ jobs:
         # signed above, so failing here would only redden the run: it would not
         # unship a vulnerable image. exit-code:0 + continue-on-error keep CVEs
         # (and even a Trivy/DB outage) from failing the build; findings still
-        # flow to the Security tab below. The real blocking gate is
-        # docker-image-scan.yml, which re-scans the published image and fails
-        # (notifying admins) on a fixable CRITICAL/HIGH CVE. It runs on a
-        # workflow_run trigger the moment THIS workflow completes (so the gap
-        # between publish and the blocking scan is the scan's own duration
-        # (minutes), not a 24h cron window) plus a daily cron as a safety net.
-        # Accepted residual risk: an image is live for that short scan window
-        # before the gate fires; see docs/SELF-HOSTING.md / the risk register.
+        # flow to the Security tab below. Review them before promoting the
+        # candidate: the inherited scheduled scanner targets the upstream image.
         continue-on-error: true
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
