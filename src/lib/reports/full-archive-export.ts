@@ -1720,6 +1720,7 @@ export const ARCHIVE_EXCLUDED_TABLES: Record<string, string> = {
     "what Bolagsverket's registers said when a byrå team read them for its kundkännedom of the client: the firm's own documentation of its search, as byra_client_kyc",
   company_inbound_domains: 'inbound-mail infrastructure',
   company_inboxes: 'inbound-mail infrastructure',
+  company_external_intake_addresses: 'display address for an externally managed intake mailbox; operational configuration, not räkenskapsinformation (received inbox items and documents are exported separately)',
   company_sending_domains: 'outbound-mail infrastructure (sender domain verification state)',
   company_invitations: 'membership state, meaningless outside the platform',
   company_members: 'membership state, meaningless outside the platform',

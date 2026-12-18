@@ -1227,6 +1227,7 @@ export const SESSION_ROUTE_PARITY: Record<string, ParityEntry> = {
   'POST /api/inkorg/items/restore': covered([`POST ${V}/inbox-items/:id/restore`], 'no MCP tool yet: a person puts an item back from Senast borttagna'),
   'POST /api/extensions/ext/invoice-inbox/inbox/previous/stop': gap('P3', 'stop an earlier inbox address a rename kept (crm#1209), like rotate'),
   'POST /api/extensions/ext/invoice-inbox/inbox/rotate': gap('P3', 'rotate the inbound e-mail address'),
+  'PUT /api/extensions/ext/invoice-inbox/inbox/external-address': uiOnly('an owner or admin sets or clears the display address for a mailbox managed outside Accounted; partner APIs deliver documents, not configure the mailbox'),
   'POST /api/extensions/ext/invoice-inbox/inbound': machine(WEBHOOK),
 
   // mail (Gmail receipt hunt). Searching a mailbox stays a press by a
