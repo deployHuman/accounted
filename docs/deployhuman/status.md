@@ -24,7 +24,7 @@ error; the unconfigured state is separate. Not exposed to agent/MCP surfaces.
 | Item | Value |
 |---|---|
 | Upstream base | `cb083c11183bde1bd08094e9b56507cb303d7e8a` |
-| Feature branch | `fix/booking-external-email-intake` (head `2afd669a`) |
+| Feature branch | `fix/booking-external-email-intake` (head `6f22c1538`, pushed; production candidate still `ebbeba3`) |
 | Fork PR (CI) | deployHuman/accounted#1, open, not merged |
 | Candidate branch | `booking/external-mailbox-candidate` (head `ebbeba39`) = feature + packaging |
 | Candidate image | `ghcr.io/deployhuman/gnubok:ebbeba3@sha256:afaaad812f3dae16d677162e84ebd20eb53ffe535f45a0a6b18dc0b5fd50899a` (index; revision label `ebbeba39ad21ae8012b90b94bd377e9d49ca6c43`) |
@@ -63,7 +63,7 @@ Upstream auto-update timer disabled while on the fork pin.
    pause the upstream auto-updater.
 3. Cutover with explicit approval, then verify Vägar in and Inkorg with the
    existing poller.
-4. Superseded by the active plan: the 503 part goes upstream as its own PR,
-   the external address as a discussion issue, and the fork feature takes
-   upstream by merge, not rebase. A local commit `6f22c1538` (copy and
-   button layout) is not yet deployed.
+4. Superseded by the active plan: the 503 part goes upstream as its own PR
+   (#5444), the external address as a discussion issue, and the fork feature
+   takes upstream by merge, not rebase. Commit `6f22c1538` (copy and button
+   layout) is pushed to the fork but not yet deployed.

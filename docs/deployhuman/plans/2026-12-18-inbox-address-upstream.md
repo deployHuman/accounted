@@ -34,7 +34,7 @@
 | A | Upstream fix: 200 `{ address: null, configured: false }` instead of 503 | branch `fix/inbox-address-unconfigured`, commit `b40862352`, worktree `../Accounted-Booking-worktrees/fix-inbox-address-unconfigured`, base `upstream/main` `e4a2f3480` | pushed; PR #5444 open; CLA signed |
 | A-text | PR description | [drafts/2026-12-18-upstream-pr-inbox-address-unconfigured.md](drafts/2026-12-18-upstream-pr-inbox-address-unconfigured.md) | opened as PR #5444 |
 | B-text | Discussion issue for the external address | [drafts/2026-12-18-upstream-issue-external-intake.md](drafts/2026-12-18-upstream-issue-external-intake.md) | awaiting user review; PR number filled |
-| C | Fork feature: copy clarified, buttons moved below the note | branch `fix/booking-external-email-intake`, commit `6f22c1538` | committed locally, not pushed, not deployed (user declined shipping for now) |
+| C | Fork feature: copy clarified, buttons moved below the note | branch `fix/booking-external-email-intake`, commit `6f22c1538` | pushed to fork; not deployed (user declined shipping for now) |
 | D | Upstream-merge routine for running fork features | `deployhuman/main` commit `08c8fdc7c` | committed locally, not pushed |
 
 ## Next steps
