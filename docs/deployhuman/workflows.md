@@ -26,6 +26,27 @@ git log --oneline <deployed-sha>..upstream/main | wc -l
 git diff --name-only <deployed-sha> upstream/main -- supabase/migrations
 ```
 
+### Keep a running fork feature current
+
+While production runs a fork feature branch that upstream has not taken
+(for example `fix/booking-external-email-intake`), bring upstream in by
+**merging**, not rebasing, so the fork PR and the deployed SHA stay in history
+and nothing is force-pushed:
+
+```bash
+cd ../Accounted-Booking-worktrees/<feature-branch>
+git fetch upstream
+git merge upstream/main                       # resolve conflicts here, once
+git switch booking/<slug>-candidate && git merge <feature-branch>
+git diff --name-only <deployed-sha> HEAD -- supabase/migrations   # what the deploy will apply
+```
+
+Then continue with section 3 (fork CI), 4 (candidate image) and 5 (deploy).
+When upstream lands a fix that overlaps the feature (for example its own
+handling of an unconfigured inbound domain), take upstream's version in the
+merge and keep only what the feature still adds. Once upstream ships the whole
+feature, return production to an upstream pin and re-enable the auto-updater.
+
 ## 2. Start a change
 
 ```bash
