@@ -1,6 +1,6 @@
 # Plan: inbox address on installs without inbound email
 
-**Status:** ACTIVE (review of upstream texts pending). Started 2026-12-18.
+**Status:** ACTIVE (PR #5444 open; issue draft awaiting review). Started 2026-12-18.
 
 ## Goal
 
@@ -31,26 +31,19 @@
 
 | # | Item | Where | State |
 |---|---|---|---|
-| A | Upstream fix: 200 `{ address: null, configured: false }` instead of 503 | branch `fix/inbox-address-unconfigured`, commit `3a644ad04`, worktree `../Accounted-Booking-worktrees/fix-inbox-address-unconfigured`, base `upstream/main` `e4a2f3480` | committed locally, not pushed |
-| A-text | PR description | [drafts/2026-12-18-upstream-pr-inbox-address-unconfigured.md](drafts/2026-12-18-upstream-pr-inbox-address-unconfigured.md) | awaiting user review |
-| B-text | Discussion issue for the external address | [drafts/2026-12-18-upstream-issue-external-intake.md](drafts/2026-12-18-upstream-issue-external-intake.md) | awaiting user review; fill in the PR number |
+| A | Upstream fix: 200 `{ address: null, configured: false }` instead of 503 | branch `fix/inbox-address-unconfigured`, commit `3a644ad04`, worktree `../Accounted-Booking-worktrees/fix-inbox-address-unconfigured`, base `upstream/main` `e4a2f3480` | pushed; PR #5444 open |
+| A-text | PR description | [drafts/2026-12-18-upstream-pr-inbox-address-unconfigured.md](drafts/2026-12-18-upstream-pr-inbox-address-unconfigured.md) | opened as PR #5444 |
+| B-text | Discussion issue for the external address | [drafts/2026-12-18-upstream-issue-external-intake.md](drafts/2026-12-18-upstream-issue-external-intake.md) | awaiting user review; PR number filled |
 | C | Fork feature: copy clarified, buttons moved below the note | branch `fix/booking-external-email-intake`, commit `6f22c1538` | committed locally, not pushed, not deployed (user declined shipping for now) |
 | D | Upstream-merge routine for running fork features | `deployhuman/main` commit `08c8fdc7c` | committed locally, not pushed |
 
 ## Next steps
 
-1. User reviews the A diff (`git show 3a644ad04` in the worktree) and both
-   drafts. Adjust text here if needed.
-2. On approval:
-   1. `git push -u origin fix/inbox-address-unconfigured`
-   2. Optional: fork CI first with a draft PR to fork `main`
-      (`gh pr create -R deployHuman/accounted --base main --head fix/inbox-address-unconfigured --draft`),
-      because the new route test and the full suite have not run locally.
-   3. `gh pr create -R erp-mafia/accounted --base main --head deployHuman:fix/inbox-address-unconfigured --title "fix(invoice-inbox): answer 200 when the install receives no email" --body-file docs/deployhuman/plans/drafts/2026-12-18-upstream-pr-inbox-address-unconfigured.md`
-   4. Sign the CLA when the bot links it, then tick the box in the PR.
-   5. Put the PR number into the issue draft, then
-      `gh issue create -R erp-mafia/accounted --title "Self-hosted: show an intake address that is managed outside Accounted" --body-file docs/deployhuman/plans/drafts/2026-12-18-upstream-issue-external-intake.md`
-   6. `git push origin deployhuman/main` (this plan, drafts and item D).
+1. On PR #5444: sign the CLA when the bot links it, tick the box in the PR
+   once CI is green, and answer review comments.
+2. User reviews the issue draft, then
+   `gh issue create -R erp-mafia/accounted --title "Self-hosted: show an intake address that is managed outside Accounted" --body-file docs/deployhuman/plans/drafts/2026-12-18-upstream-issue-external-intake.md`
+3. `git push origin deployhuman/main` (this plan, drafts and item D).
 3. When C should ship: candidate branch, image build, SmartBomhus repin
    ([workflows.md](../workflows.md) sections 4 and 5). No new migration.
 4. When A merges upstream: merge `upstream/main` into

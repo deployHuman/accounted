@@ -2,7 +2,7 @@
 
 ## Context
 
-Self-hosted installs without Resend inbound cannot get an Inkorgsadress (see #<PR number> for the 503 part). Some of us still receive underlag by email: our own mailbox is polled by a small service that pushes each attachment through the v1 partner endpoint (`POST /api/v1/companies/{id}/inbox-items`). Items land in Dokumentinkorg like any other delivery.
+Self-hosted installs without Resend inbound cannot get an Inkorgsadress (see #5444 for the 503 part). Some of us still receive underlag by email: our own mailbox is polled by a small service that pushes each attachment through the v1 partner endpoint (`POST /api/v1/companies/{id}/inbox-items`). Items land in Dokumentinkorg like any other delivery.
 
 What is missing is the *address*: the people who forward receipts (staff, suppliers, a forwarding rule) look in Vägar in and Inkorg for "where do I send this", and on such an install there is nothing to show or copy.
 
