@@ -40,4 +40,4 @@ The unconfigured answer returns before any company data is read, and the route k
 - [x] New or changed UI strings exist in both `src/messages/sv.json` and `src/messages/en.json` (`inkorg.address_unconfigured`)
 - [x] Migrations (if any) are new files in `supabase/migrations/`; no edits to already-shipped migrations (none)
 - [x] Core builds with zero extensions enabled (no imports from `@/extensions/` in core code)
-- [ ] I have signed the Contributor License Agreement
+- [x] I have signed the Contributor License Agreement
