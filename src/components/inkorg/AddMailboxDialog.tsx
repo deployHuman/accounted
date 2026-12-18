@@ -12,7 +12,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { DestructiveConfirmDialog, useDestructiveConfirm } from '@/components/ui/destructive-confirm-dialog'
 import { DoneChip } from '@/components/ui/done-chip'
@@ -20,6 +20,7 @@ import { RollingCount } from '@/components/ui/rolling-count'
 import { useToast } from '@/components/ui/use-toast'
 import type { BankIdResult } from '@/components/auth/BankIdAuth'
 import { copyInboxAddress, type AddressCopyState } from '@/components/extensions/general/inbox-address-copy'
+import { readIntakeAddress, writeExternalIntakeAddress, type IntakeAddress } from '@/components/extensions/general/intake-address'
 import { MAIL_SETTINGS_HREF, readsAutomatically, summarizeMailboxes } from '@/components/extensions/general/mail-connections'
 import { RequestGmailAccessButton } from '@/components/extensions/general/RequestGmailAccessButton'
 import { useMailConnections } from '@/components/extensions/general/use-mail-connections'
@@ -40,23 +41,14 @@ import { useFormat } from '@/lib/hooks/use-format'
 import { formatOrgNumberDisplay } from '@/lib/invariants/org-number'
 import { ConnectHeader } from '@/components/connect/connect-header'
 import { ConnectDialogSlot, useConnectDialog, type ConnectStep } from '@/components/connect/use-connect-dialog'
+import { useCompanyOptional } from '@/contexts/CompanyContext'
 import { DoorMark } from './door-icon'
 import { useKivraActivation, type KivraActivationEvent, type KivraAsk, type KivraMoment } from './use-kivra-activation'
 
 /** Loaded only when a Kivra connect asks for BankID. */
 const BankIdAuth = dynamic(() => import('@/components/auth/BankIdAuth').then((mod) => mod.BankIdAuth), { ssr: false })
 
-type AddressState =
-  | { status: 'loading' }
-  /**
-   * carriesName: false once a rename left the address on the old name, null when unknown.
-   * previous: earlier addresses a rename kept; they still receive.
-   */
-  | { status: 'ready'; address: string; carriesName: boolean | null; previous: string[] }
-  /** 404: no address provisioned yet, the one case where creating one retires nothing. */
-  | { status: 'none' }
-  /** Any other answer: we do not know whether an address exists, so nothing may create one. */
-  | { status: 'failed' }
+type AddressState = IntakeAddress | { source: 'loading' } | { source: 'failed' }
 
 /**
  * Every door a document can come in through, with how to connect it, each
@@ -210,40 +202,33 @@ function ListDoorRow({ door, status, notes, extra, children }: DoorRowFrameProps
  * none, rename it after the company's name changed, and stop an earlier one.
  * `line` is one more line under the address (Vägar in's "forward here").
  */
-export function IntakeAddressRow({ Row = ListDoorRow, line }: { Row?: ComponentType<DoorRowFrameProps>; line?: ReactNode } = {}) {
+interface IntakeAddressRowProps {
+  Row?: ComponentType<DoorRowFrameProps>
+  line?: ReactNode
+  manageExternal?: boolean
+}
+
+export function IntakeAddressRow(props: IntakeAddressRowProps = {}) {
+  const companyId = useCompanyOptional()?.company?.id
+  return <CompanyIntakeAddressRow key={companyId} {...props} />
+}
+
+function CompanyIntakeAddressRow({ Row = ListDoorRow, line, manageExternal }: IntakeAddressRowProps) {
   const t = useTranslations('inkorg')
   const tCommon = useTranslations('common')
   const locale = useLocale()
   const { toast } = useToast()
   const { dialogProps, confirm } = useDestructiveConfirm()
-  const [state, setState] = useState<AddressState>({ status: 'loading' })
+  const [state, setState] = useState<AddressState>({ source: 'loading' })
   const [copy, setCopy] = useState<AddressCopyState>('idle')
   const [creating, setCreating] = useState(false)
   const [renaming, setRenaming] = useState(false)
 
   const load = useCallback(async () => {
     try {
-      const res = await fetch('/api/extensions/ext/invoice-inbox/inbox/address')
-      if (res.ok) {
-        const json = (await res.json()) as {
-          data?: { address?: string; carries_company_name?: boolean | null; previous?: string[] | null }
-        }
-        const data = json.data
-        setState(
-          data?.address
-            ? {
-                status: 'ready',
-                address: data.address,
-                carriesName: data.carries_company_name ?? null,
-                previous: data.previous ?? [],
-              }
-            : { status: 'failed' },
-        )
-        return
-      }
-      setState(res.status === 404 ? { status: 'none' } : { status: 'failed' })
+      setState(await readIntakeAddress())
     } catch {
-      setState({ status: 'failed' })
+      setState({ source: 'failed' })
     }
   }, [])
 
@@ -324,25 +309,54 @@ export function IntakeAddressRow({ Row = ListDoorRow, line }: { Row?: ComponentT
     await load()
   }
 
-  if (state.status === 'loading') {
+  if (state.source === 'loading') {
     return <Row door="intake_email" status={<Skeleton className="mt-1 h-4 w-48 rounded-sm" />} />
   }
-  if (state.status === 'failed') {
+  if (state.source === 'failed') {
     return <Row door="intake_email" status={<AttnLine>{t('address_load_failed')}</AttnLine>} />
   }
-  if (state.status === 'none') {
+  const externalControl = manageExternal && (
+    <ExternalAddressDialog
+      address={state.source === 'external' ? state.address : null}
+      onSaved={() => {
+        setCopy('idle')
+        setState({ source: 'loading' })
+        void load()
+      }}
+    />
+  )
+
+  if (state.source === 'unconfigured') {
+    return <Row door="intake_email" status={t('address_not_configured')}>{externalControl}</Row>
+  }
+  if (state.source === 'not_provisioned') {
     return (
       <Row door="intake_email">
         <Button onClick={() => void onCreate()} loading={creating}>
           {t('address_create')}
         </Button>
+        {externalControl}
       </Row>
     )
   }
+  const isExternal = state.source === 'external'
+  const actions = (
+    <>
+      <Button variant="outline" onClick={() => void onCopy(state.address)}>
+        {copy === 'copied' ? <CheckIcon className="h-3.5 w-3.5" /> : <Square2StackIcon className="h-3.5 w-3.5" />}
+        {copy === 'copied' ? t('copied') : t('copy')}
+      </Button>
+      <span className="sr-only" aria-live="polite">
+        {copy === 'copied' ? t('copied') : ''}
+      </span>
+      {externalControl}
+    </>
+  )
+
   return (
     <Row
       door="intake_email"
-      connected
+      connected={state.source === 'resend'}
       status={
         <code data-ph-mask="" className="break-all text-xs text-foreground">
           {state.address}
@@ -350,9 +364,11 @@ export function IntakeAddressRow({ Row = ListDoorRow, line }: { Row?: ComponentT
       }
       notes={
         <>
-          {line ? <p className="text-xs text-muted-foreground">{line}</p> : null}
+          {isExternal
+            ? <p className="text-xs text-muted-foreground">{t('address_external_note')}</p>
+            : line ? <p className="text-xs text-muted-foreground">{line}</p> : null}
           {copy === 'failed' && <AttnLine>{t('address_copy_failed')}</AttnLine>}
-          {state.previous.map((previous) => (
+          {state.source === 'resend' && state.previous.map((previous) => (
             <p key={previous} className="mt-0.5 text-xs">
               {t('address_previous')}{' '}
               <code data-ph-mask="" className="break-all">
@@ -368,7 +384,7 @@ export function IntakeAddressRow({ Row = ListDoorRow, line }: { Row?: ComponentT
               </button>
             </p>
           ))}
-          {state.carriesName === false && (
+          {state.source === 'resend' && state.carriesName === false && (
             <AttnLine
               className="mt-0.5"
               action={{ label: renaming ? t('address_renaming') : t('address_rename'), onClick: () => void onRename() }}
@@ -378,16 +394,79 @@ export function IntakeAddressRow({ Row = ListDoorRow, line }: { Row?: ComponentT
           )}
         </>
       }
+      extra={isExternal ? <div className="flex flex-wrap items-center gap-2">{actions}</div> : undefined}
     >
-      <Button variant="outline" onClick={() => void onCopy(state.address)}>
-        {copy === 'copied' ? <CheckIcon className="h-3.5 w-3.5" /> : <Square2StackIcon className="h-3.5 w-3.5" />}
-        {copy === 'copied' ? t('copied') : t('copy')}
-      </Button>
-      <span className="sr-only" aria-live="polite">
-        {copy === 'copied' ? t('copied') : ''}
-      </span>
-      <DestructiveConfirmDialog {...dialogProps} />
+      {!isExternal && actions}
+      {state.source === 'resend' && <DestructiveConfirmDialog {...dialogProps} />}
     </Row>
+  )
+}
+
+function ExternalAddressDialog({ address, onSaved }: { address: string | null; onSaved: () => void }) {
+  const t = useTranslations('inkorg')
+  const tCommon = useTranslations('common')
+  const fieldId = useId()
+  const [open, setOpen] = useState(false)
+  const [draft, setDraft] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  async function save(nextAddress: string | null) {
+    setSaving(true)
+    setError(null)
+    try {
+      const res = await writeExternalIntakeAddress(nextAddress)
+      if (!res.ok) {
+        setError(t(res.status === 400 ? 'address_external_invalid' : 'address_external_save_failed'))
+        return
+      }
+      setOpen(false)
+      onSaved()
+    } catch {
+      setError(t('address_external_save_failed'))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={(next) => {
+      if (saving) return
+      if (next) {
+        setDraft(address ?? '')
+        setError(null)
+      }
+      setOpen(next)
+    }}>
+      <DialogTrigger asChild>
+        <Button variant="outline">{t(address ? 'address_external_edit' : 'address_external_add')}</Button>
+      </DialogTrigger>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{t('address_external_title')}</DialogTitle>
+          <DialogDescription>{t('address_external_setup')}</DialogDescription>
+        </DialogHeader>
+        <form className="space-y-4" onSubmit={(event) => {
+          event.preventDefault()
+          void save(draft.trim())
+        }}>
+          <div className="space-y-2">
+            <Label htmlFor={fieldId}>{t('address_external_label')}</Label>
+            <Input id={fieldId} type="email" required maxLength={254} value={draft} disabled={saving}
+              onChange={(event) => setDraft(event.target.value)} data-ph-mask="" />
+          </div>
+          {error && <AttnLine>{error}</AttnLine>}
+          <DialogFooter>
+            {address && (
+              <Button type="button" variant="outline" disabled={saving} onClick={() => void save(null)}>
+                {t('address_external_clear')}
+              </Button>
+            )}
+            <Button type="submit" loading={saving}>{tCommon('save')}</Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
   )
 }
 

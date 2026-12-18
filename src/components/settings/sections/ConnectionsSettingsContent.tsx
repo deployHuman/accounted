@@ -383,8 +383,10 @@ export function ConnectionsSettingsContent() {
       .then(async (res) => {
         if (cancelled) return
         if (res.ok) {
-          const body = (await res.json()) as { data?: { address?: string } }
-          if (!cancelled) setInboxAddress(body.data?.address ?? null)
+          const body = (await res.json()) as { data?: { source?: string; address?: string } }
+          // This legacy row describes native forwarding. External setup lives in Vägar in.
+          if (!cancelled && body.data?.source === 'resend') setInboxAddress(body.data.address ?? null)
+          else if (!cancelled) setInboxAddressReadable(false)
           return
         }
         if (res.status === 404) setInboxAddress(null)
