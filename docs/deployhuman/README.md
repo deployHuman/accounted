@@ -36,6 +36,9 @@ are deliberately **not** in this public repository. They live in SmartBomhus
 | `fix/*`, `feat/*` | `upstream/main` | one focused change each, shaped as a future upstream PR; no fork-only files | fork (PR to fork `main` for CI), later upstream |
 | `booking/*-candidate` | feature branch(es) + fork packaging commit | deployable image for our instance | fork (manual image build) |
 
+`deployhuman/main` is the fork's GitHub default branch, so PRs that should run
+CI against the upstream mirror must pass `--base main` explicitly.
+
 Rules:
 
 - Feature branches start from `upstream/main`, never from `deployhuman/main`,
