@@ -49,7 +49,9 @@ Rules:
   saying so.
 
 See [workflows.md](workflows.md) for the step-by-step procedures and
-[status.md](status.md) for what is in flight.
+[status.md](status.md) for what is in flight, and [plans/](plans/) for
+multi-step plans (named `YYYY-MM-DD-slug.md`, drafts for upstream texts in
+`plans/drafts/`).
 
 ## Workstation safety
 

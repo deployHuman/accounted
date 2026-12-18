@@ -1,6 +1,10 @@
 # In-flight work
 
-Update this file when a branch, PR or candidate changes state.
+Update this file when a branch, PR or candidate changes state. Multi-step
+work has a plan in [plans/](plans/).
+
+**Active plan:** [plans/2026-12-18-inbox-address-upstream.md](plans/2026-12-18-inbox-address-upstream.md)
+(upstream 503 fix PR, discussion issue, and keeping the fork feature current).
 
 ## External email intake address (Vägar in / Inkorg)
 
@@ -59,5 +63,7 @@ Upstream auto-update timer disabled while on the fork pin.
    pause the upstream auto-updater.
 3. Cutover with explicit approval, then verify Vägar in and Inkorg with the
    existing poller.
-4. After it has run in production: rebase on `upstream/main` and propose
-   upstream.
+4. Superseded by the active plan: the 503 part goes upstream as its own PR,
+   the external address as a discussion issue, and the fork feature takes
+   upstream by merge, not rebase. A local commit `6f22c1538` (copy and
+   button layout) is not yet deployed.

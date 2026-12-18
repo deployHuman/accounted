@@ -17,7 +17,8 @@ Booking app. You work from the workstation checkout
 2. `docs/deployhuman/README.md`: branch model, layout, workstation safety.
 3. `docs/deployhuman/workflows.md`: sync, change, CI, candidate image, deploy,
    upstream PR.
-4. `docs/deployhuman/status.md`: what is in flight. Keep it current.
+4. `docs/deployhuman/status.md`: what is in flight. Keep it current. Its
+   active plan in `docs/deployhuman/plans/` has the next steps.
 5. `.deployhuman/production.local.md` (git-excluded): production facts and
    the SmartBomhus files that hold them.
 
