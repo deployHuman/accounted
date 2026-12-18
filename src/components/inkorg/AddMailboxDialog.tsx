@@ -339,6 +339,20 @@ function CompanyIntakeAddressRow({ Row = ListDoorRow, line, manageExternal }: In
       </Row>
     )
   }
+  const isExternal = state.source === 'external'
+  const actions = (
+    <>
+      <Button variant="outline" onClick={() => void onCopy(state.address)}>
+        {copy === 'copied' ? <CheckIcon className="h-3.5 w-3.5" /> : <Square2StackIcon className="h-3.5 w-3.5" />}
+        {copy === 'copied' ? t('copied') : t('copy')}
+      </Button>
+      <span className="sr-only" aria-live="polite">
+        {copy === 'copied' ? t('copied') : ''}
+      </span>
+      {externalControl}
+    </>
+  )
+
   return (
     <Row
       door="intake_email"
@@ -350,7 +364,7 @@ function CompanyIntakeAddressRow({ Row = ListDoorRow, line, manageExternal }: In
       }
       notes={
         <>
-          {state.source === 'external'
+          {isExternal
             ? <p className="text-xs text-muted-foreground">{t('address_external_note')}</p>
             : line ? <p className="text-xs text-muted-foreground">{line}</p> : null}
           {copy === 'failed' && <AttnLine>{t('address_copy_failed')}</AttnLine>}
@@ -380,15 +394,9 @@ function CompanyIntakeAddressRow({ Row = ListDoorRow, line, manageExternal }: In
           )}
         </>
       }
+      extra={isExternal ? <div className="flex flex-wrap items-center gap-2">{actions}</div> : undefined}
     >
-      <Button variant="outline" onClick={() => void onCopy(state.address)}>
-        {copy === 'copied' ? <CheckIcon className="h-3.5 w-3.5" /> : <Square2StackIcon className="h-3.5 w-3.5" />}
-        {copy === 'copied' ? t('copied') : t('copy')}
-      </Button>
-      <span className="sr-only" aria-live="polite">
-        {copy === 'copied' ? t('copied') : ''}
-      </span>
-      {externalControl}
+      {!isExternal && actions}
       {state.source === 'resend' && <DestructiveConfirmDialog {...dialogProps} />}
     </Row>
   )
