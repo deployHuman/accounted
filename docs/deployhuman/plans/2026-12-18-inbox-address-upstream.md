@@ -31,7 +31,7 @@
 
 | # | Item | Where | State |
 |---|---|---|---|
-| A | Upstream fix: 200 `{ address: null, configured: false }` instead of 503 | branch `fix/inbox-address-unconfigured`, commit `a3a5c2326`, worktree `../Accounted-Booking-worktrees/fix-inbox-address-unconfigured`, base `upstream/main` `e4a2f3480` | committed locally, not pushed |
+| A | Upstream fix: 200 `{ address: null, configured: false }` instead of 503 | branch `fix/inbox-address-unconfigured`, commit `3a644ad04`, worktree `../Accounted-Booking-worktrees/fix-inbox-address-unconfigured`, base `upstream/main` `e4a2f3480` | committed locally, not pushed |
 | A-text | PR description | [drafts/2026-12-18-upstream-pr-inbox-address-unconfigured.md](drafts/2026-12-18-upstream-pr-inbox-address-unconfigured.md) | awaiting user review |
 | B-text | Discussion issue for the external address | [drafts/2026-12-18-upstream-issue-external-intake.md](drafts/2026-12-18-upstream-issue-external-intake.md) | awaiting user review; fill in the PR number |
 | C | Fork feature: copy clarified, buttons moved below the note | branch `fix/booking-external-email-intake`, commit `6f22c1538` | committed locally, not pushed, not deployed (user declined shipping for now) |
@@ -39,7 +39,7 @@
 
 ## Next steps
 
-1. User reviews the A diff (`git show a3a5c2326` in the worktree) and both
+1. User reviews the A diff (`git show 3a644ad04` in the worktree) and both
    drafts. Adjust text here if needed.
 2. On approval:
    1. `git push -u origin fix/inbox-address-unconfigured`
