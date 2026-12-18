@@ -42,6 +42,10 @@ bookkeeping archive as configuration (inbox items and documents still export).
 Superseded: image `ghcr.io/deployhuman/gnubok:eec0043` predates the CI fixes;
 do not deploy it.
 
+**Deployed to production 2026-12-18** (SmartBomhus `98d5969`): all nine
+pending migrations applied after an automatic pre-migration dump, app healthy.
+Upstream auto-update timer disabled while on the fork pin.
+
 ### Next steps
 
 1. Done: CI green, image built, index digest and revision label verified.
