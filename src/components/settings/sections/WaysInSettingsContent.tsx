@@ -51,7 +51,7 @@ export function WaysInSettingsContent() {
   const t = useTranslations('ways_in')
   const searchParams = useSearchParams()
   const router = useRouter()
-  const { isSandbox } = useCompany()
+  const { isSandbox, role } = useCompany()
 
   // Read once, at mount: the parameters leave the URL right below, and a
   // notice such as "tick the Gmail box", or the toast for a new mailbox
@@ -89,7 +89,7 @@ export function WaysInSettingsContent() {
 
       {hasInbox ? (
         <SettingsGroup label={t('group_mail_in')}>
-          <IntakeAddressRow Row={WayRow} line={t('mail_in_line')} />
+          <IntakeAddressRow Row={WayRow} line={t('mail_in_line')} manageExternal={role === 'owner' || role === 'admin'} />
         </SettingsGroup>
       ) : null}
 

@@ -13,8 +13,9 @@ async function readAddress(): Promise<string | null> {
   try {
     const res = await fetch(ADDRESS_URL)
     if (!res.ok) return null
-    const json = (await res.json()) as { data?: { address?: string } }
-    return json.data?.address || null
+    const json = (await res.json()) as { data?: { source?: string; address?: string } }
+    // The automatic hint tells users to forward mail. Only suggest native intake here.
+    return json.data?.source === 'resend' ? json.data.address || null : null
   } catch {
     return null
   }

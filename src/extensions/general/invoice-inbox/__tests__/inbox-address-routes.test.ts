@@ -21,6 +21,9 @@ function findRoute(method: string, path: string) {
 
 const addressRoute = findRoute('GET', '/inbox/address')
 const rotateRoute = findRoute('POST', '/inbox/rotate')
+const externalRoute = findRoute('PUT', '/inbox/external-address')
+const EXTERNAL = 'receipts+booking@example.test'
+const EXTERNAL_TABLE = 'company_external_intake_addresses'
 
 function buildCtx(supabase: unknown): ExtensionContext {
   return {
@@ -66,6 +69,7 @@ describe('GET /inbox/address', () => {
 
   it('says the address no longer carries a renamed company name and lists the previous addresses', async () => {
     const { supabase, enqueue, findCalls } = createQueuedMockSupabase()
+    enqueue({ data: null }) // no external address
     enqueue({ data: { ...ACTIVE, local_part: 'gammalt-namn-ab-m4tz', slug_seed: 'gammalt-namn-ab' } })
     enqueue({ data: [{ local_part: 'tidigare-ab-x7f2' }] }) // previous addresses
     enqueue({ data: { name: 'Nytt Namn AB' } }) // companies.name
@@ -75,6 +79,7 @@ describe('GET /inbox/address', () => {
 
     expect(status).toBe(200)
     expect(body.data).toMatchObject({
+      source: 'resend',
       address: 'gammalt-namn-ab-m4tz@in.example.test',
       carries_company_name: false,
       previous: ['tidigare-ab-x7f2@in.example.test'],
@@ -84,6 +89,7 @@ describe('GET /inbox/address', () => {
 
   it('says the address carries the name when nothing was renamed', async () => {
     const { supabase, enqueue } = createQueuedMockSupabase()
+    enqueue({ data: null })
     enqueue({ data: ACTIVE })
     enqueue({ data: [] })
     enqueue({ data: { name: 'Nytt Namn AB' } })
@@ -95,6 +101,7 @@ describe('GET /inbox/address', () => {
 
   it('still answers with the address when the extra reads fail', async () => {
     const { supabase, enqueue } = createQueuedMockSupabase()
+    enqueue({ data: null })
     enqueue({ data: ACTIVE })
     enqueue({ data: null, error: { message: 'boom' } })
     enqueue({ data: null, error: { message: 'boom' } })
@@ -112,9 +119,98 @@ describe('GET /inbox/address', () => {
   it('returns 404 when the company has no active address', async () => {
     const { supabase, enqueue } = createQueuedMockSupabase()
     enqueue({ data: null })
+    enqueue({ data: null })
 
     const res = await addressRoute.handler(createMockRequest('/inbox/address'), buildCtx(supabase))
     expect(res.status).toBe(404)
+    expect(await res.json()).toMatchObject({ code: 'INBOX_NOT_PROVISIONED' })
+  })
+
+  it.each([undefined, 'in.example.test'])('returns the external address with native domain %s', async (domain) => {
+    if (domain) process.env.RESEND_INBOUND_DOMAIN = domain
+    else delete process.env.RESEND_INBOUND_DOMAIN
+    const { supabase, enqueue, findCalls } = createQueuedMockSupabase()
+    enqueue({ data: { address: EXTERNAL } })
+
+    const res = await addressRoute.handler(createMockRequest('/inbox/address'), buildCtx(supabase))
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ data: { source: 'external', address: EXTERNAL } })
+    expect(findCalls(EXTERNAL_TABLE, 'eq')).toEqual([['company_id', 'company-1']])
+    expect(findCalls('company_inboxes', 'select')).toHaveLength(0)
+  })
+
+  it('returns unconfigured rather than a 503 without either address source', async () => {
+    delete process.env.RESEND_INBOUND_DOMAIN
+    const { supabase, enqueue, findCalls } = createQueuedMockSupabase()
+    enqueue({ data: null })
+
+    const res = await addressRoute.handler(createMockRequest('/inbox/address'), buildCtx(supabase))
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ data: { source: 'unconfigured', address: null } })
+    expect(findCalls('company_inboxes', 'select')).toHaveLength(0)
+  })
+
+  it.each(['external', 'resend'])('does not turn a %s read error into an absent address', async (source) => {
+    const { supabase, enqueue } = createQueuedMockSupabase()
+    if (source === 'resend') enqueue({ data: null })
+    else delete process.env.RESEND_INBOUND_DOMAIN
+    enqueue({ data: null, error: { message: 'connection reset' } })
+
+    const res = await addressRoute.handler(createMockRequest('/inbox/address'), buildCtx(supabase))
+    expect(res.status).toBe(500)
+    expect(await res.json()).toMatchObject({ error: expect.stringContaining('connection reset') })
+  })
+})
+
+describe('PUT /inbox/external-address', () => {
+  function request(raw: string) {
+    return new Request('http://localhost/inbox/external-address', { method: 'PUT', body: raw })
+  }
+
+  it('uses the dispatcher company-admin gate', () => {
+    expect(externalRoute.requireAdmin).toBe(true)
+    expect(externalRoute.skipAuth).not.toBe(true)
+  })
+
+  it('stores the trimmed address using only the company in the authenticated context', async () => {
+    const { supabase, enqueue, findCalls } = createQueuedMockSupabase()
+    enqueue({ data: null })
+    const res = await externalRoute.handler(request(JSON.stringify({ address: ` ${EXTERNAL} ` })), buildCtx(supabase))
+
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ data: { address: EXTERNAL } })
+    expect(findCalls(EXTERNAL_TABLE, 'upsert')).toEqual([
+      [{ company_id: 'company-1', address: EXTERNAL }, { onConflict: 'company_id' }],
+    ])
+    expect(supabase.rpc).not.toHaveBeenCalled()
+  })
+
+  it('clears only that company override without changing a native inbox', async () => {
+    const { supabase, enqueue, findCalls } = createQueuedMockSupabase()
+    enqueue({ data: null })
+    const res = await externalRoute.handler(request('{"address":null}'), buildCtx(supabase))
+
+    expect(res.status).toBe(200)
+    expect(findCalls(EXTERNAL_TABLE, 'delete')).toHaveLength(1)
+    expect(findCalls(EXTERNAL_TABLE, 'eq')).toEqual([['company_id', 'company-1']])
+    expect(supabase.from).not.toHaveBeenCalledWith('company_inboxes')
+  })
+
+  it.each(['{', '{}', '{"address":""}', '{"address":"a@b"}', `{"address":"${EXTERNAL}","company_id":"company-2"}`])(
+    'rejects invalid input (%s) before persistence',
+    async (raw) => {
+      const { supabase } = createQueuedMockSupabase()
+      const res = await externalRoute.handler(request(raw), buildCtx(supabase))
+      expect(res.status).toBe(400)
+      expect(supabase.from).not.toHaveBeenCalled()
+    },
+  )
+
+  it('returns a server error if persistence fails', async () => {
+    const { supabase, enqueue } = createQueuedMockSupabase()
+    enqueue({ data: null, error: { message: 'connection reset' } })
+    const res = await externalRoute.handler(request(JSON.stringify({ address: EXTERNAL })), buildCtx(supabase))
+    expect(res.status).toBe(500)
   })
 })
 
@@ -132,6 +228,7 @@ describe('POST /inbox/rotate', () => {
   it('keep_previous mints an address with the current name through rename_company_inbox', async () => {
     const { supabase, enqueue } = createQueuedMockSupabase()
     enqueue({ data: { role: 'owner' } }) // company_members
+    enqueue({ data: null }) // no external address
     enqueue({ data: ACTIVE }) // rpc:rename_company_inbox
 
     const res = await rotateRoute.handler(rotateRequest('{"keep_previous":true}'), buildCtx(supabase))
@@ -146,6 +243,7 @@ describe('POST /inbox/rotate', () => {
   it('without a body still rotates, as the workspace and the create button call it', async () => {
     const { supabase, enqueue } = createQueuedMockSupabase()
     enqueue({ data: { role: 'admin' } })
+    enqueue({ data: null })
     enqueue({ data: ACTIVE }) // rpc:rotate_company_inbox
 
     const res = await rotateRoute.handler(rotateRequest(), buildCtx(supabase))
@@ -156,6 +254,7 @@ describe('POST /inbox/rotate', () => {
   it('answers 409 when the address already carries the company name', async () => {
     const { supabase, enqueue } = createQueuedMockSupabase()
     enqueue({ data: { role: 'owner' } })
+    enqueue({ data: null })
     enqueue({ data: null, error: { code: 'PT409', message: 'The inbox address already carries the company name' } })
 
     const res = await rotateRoute.handler(rotateRequest('{"keep_previous":true}'), buildCtx(supabase))
@@ -167,6 +266,7 @@ describe('POST /inbox/rotate', () => {
   it('answers 404 when there is no address to rename', async () => {
     const { supabase, enqueue } = createQueuedMockSupabase()
     enqueue({ data: { role: 'owner' } })
+    enqueue({ data: null })
     enqueue({ data: null, error: { code: 'P0002', message: 'No active inbox address to rename' } })
 
     const res = await rotateRoute.handler(rotateRequest('{"keep_previous":true}'), buildCtx(supabase))
@@ -179,6 +279,15 @@ describe('POST /inbox/rotate', () => {
 
     const res = await rotateRoute.handler(rotateRequest('{"keep_previous":true}'), buildCtx(supabase))
     expect(res.status).toBe(403)
+    expect(supabase.rpc).not.toHaveBeenCalled()
+  })
+
+  it.each([undefined, '{"keep_previous":true}'])('refuses native creation/rotation/rename for external (%s)', async (body) => {
+    const { supabase, enqueue } = createQueuedMockSupabase()
+    enqueue({ data: { role: 'owner' } })
+    enqueue({ data: { address: EXTERNAL } })
+    const res = await rotateRoute.handler(rotateRequest(body), buildCtx(supabase))
+    expect(res.status).toBe(409)
     expect(supabase.rpc).not.toHaveBeenCalled()
   })
 
@@ -217,6 +326,7 @@ describe('POST /inbox/previous/stop', () => {
   it('deprecates the previous address of this company and nothing else', async () => {
     const { supabase, enqueue, findCalls } = createQueuedMockSupabase()
     enqueue({ data: { role: 'owner' } }) // company_members
+    enqueue({ data: null }) // no external address
     enqueue({ data: [{ id: 'inbox-1' }] }) // company_inboxes update
 
     const res = await stopRoute.handler(
@@ -243,6 +353,7 @@ describe('POST /inbox/previous/stop', () => {
   it('answers 404 when the address is not one of the company\'s previous addresses (the active one, another company\'s)', async () => {
     const { supabase, enqueue } = createQueuedMockSupabase()
     enqueue({ data: { role: 'admin' } })
+    enqueue({ data: null })
     enqueue({ data: [] }) // no 'previous' row matched
 
     const res = await stopRoute.handler(stopRequest('{"address":"nytt-namn-ab-m4tz@in.example.test"}'), buildCtx(supabase))
@@ -271,9 +382,19 @@ describe('POST /inbox/previous/stop', () => {
   it('answers 500 without detail when the write fails', async () => {
     const { supabase, enqueue } = createQueuedMockSupabase()
     enqueue({ data: { role: 'owner' } })
+    enqueue({ data: null })
     enqueue({ data: null, error: { message: 'boom' } })
 
     const res = await stopRoute.handler(stopRequest('{"address":"tidigare-ab-x7f2@in.example.test"}'), buildCtx(supabase))
     expect(res.status).toBe(500)
+  })
+
+  it('does not stop a native address while an external one is configured', async () => {
+    const { supabase, enqueue, findCalls } = createQueuedMockSupabase()
+    enqueue({ data: { role: 'admin' } })
+    enqueue({ data: { address: EXTERNAL } })
+    const res = await stopRoute.handler(stopRequest('{"address":"tidigare-ab-x7f2@in.example.test"}'), buildCtx(supabase))
+    expect(res.status).toBe(409)
+    expect(findCalls('company_inboxes', 'update')).toHaveLength(0)
   })
 })
