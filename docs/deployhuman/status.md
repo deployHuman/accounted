@@ -23,7 +23,9 @@ error; the unconfigured state is separate. Not exposed to agent/MCP surfaces.
 | Feature branch | `fix/booking-external-email-intake` (head `2afd669a`) |
 | Fork PR (CI) | deployHuman/accounted#1, open, not merged |
 | Candidate branch | `booking/external-mailbox-candidate` (head `ebbeba39`) = feature + packaging |
-| Candidate image | `ghcr.io/deployhuman/gnubok:ebbeba3` (build in progress at time of writing) |
+| Candidate image | `ghcr.io/deployhuman/gnubok:ebbeba3@sha256:afaaad812f3dae16d677162e84ebd20eb53ffe535f45a0a6b18dc0b5fd50899a` (index; revision label `ebbeba39ad21ae8012b90b94bd377e9d49ca6c43`) |
+| Fork CI | run 50313708713 success, PR #1 16/16 checks pass |
+| Image build | run 50313702087 success (amd64, arm64, merge, sign, scan) |
 | Migration | `supabase/migrations/20261218110000_company_external_intake_addresses.sql` |
 | Related upstream issue | erp-mafia/accounted#814 (native custom-domain reception; different scope) |
 
@@ -42,8 +44,11 @@ do not deploy it.
 
 ### Next steps
 
-1. Wait for CI on PR #1 and the candidate image build; verify image digest,
-   revision label, Cosign identity and scan report.
+1. Done: CI green, image built, index digest and revision label verified.
+   Open: verify the Cosign identity (cosign is not installed on the
+   workstation) and read the Trivy findings; the workflow writes
+   `trivy-results.sarif` but neither uploads nor prints it, so the packaging
+   workflow should print a table or upload the SARIF.
 2. Production gates (see `booking-prod-deploy` skill): fresh backup, migration
    rehearsal on a restored copy (the candidate also carries the upstream
    migrations between the production pin and the base), rollback image check,
