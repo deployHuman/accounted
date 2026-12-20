@@ -1025,6 +1025,7 @@ export const invoiceInboxExtension: Extension = {
         try {
           body = await request.json()
         } catch {
+          // Not JSON: a 400 before anything is read or written.
           return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 })
         }
         if (!body.transaction_id || typeof body.transaction_id !== 'string') {
@@ -1268,7 +1269,10 @@ export const invoiceInboxExtension: Extension = {
       handler: async (_request: Request, ctx: ExtensionContext) => {
         const domain = process.env.RESEND_INBOUND_DOMAIN
         if (!domain) {
-          return NextResponse.json({ error: 'RESEND_INBOUND_DOMAIN not configured' }, { status: 503 })
+          // An install without inbound email is a setting, not an outage: a
+          // 503 here counted every page view as a server error. No address
+          // exists and none can be created, so callers offer neither.
+          return NextResponse.json({ data: { address: null, configured: false } })
         }
 
         try {
@@ -1278,7 +1282,10 @@ export const invoiceInboxExtension: Extension = {
           }
           // Read alongside, never a reason to fail the address: null when unread.
           const [previous, company] = await Promise.all([
-            listPreviousInboxes(ctx.supabase, ctx.companyId).catch(() => null),
+            listPreviousInboxes(ctx.supabase, ctx.companyId).catch((error: unknown) => {
+              ctx.log.warn('previous inbox addresses not read', { error: error instanceof Error ? error.message : String(error) })
+              return null
+            }),
             ctx.supabase.from('companies').select('name').eq('id', ctx.companyId).maybeSingle(),
           ])
           const companyName = (company.data as { name?: string } | null)?.name
@@ -1325,6 +1332,7 @@ export const invoiceInboxExtension: Extension = {
           try {
             body = JSON.parse(raw)
           } catch {
+            // Not JSON: a 400 before the address is touched.
             return NextResponse.json({ error: 'Ogiltig begäran.' }, { status: 400 })
           }
         }
