@@ -17,7 +17,7 @@ name: Build Booking Candidate Image
 # either platform's.
 #
 # Use the existing default-branch workflow path for registration, but run this
-# revision only by manual dispatch on the fork's candidate branch.
+# revision only by manual dispatch on the fork's local production branch.
 
 on:
   workflow_dispatch: {}
@@ -29,7 +29,7 @@ env:
 jobs:
   build:
     name: Build ${{ matrix.platform }}
-    if: github.repository == 'deployHuman/accounted' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/booking/voucher-saldo-history-candidate'
+    if: github.repository == 'deployHuman/accounted' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/booking/local-prod'
     runs-on: ${{ matrix.runner }}
     strategy:
       # Publishing one architecture and silently dropping the other is worse
@@ -114,7 +114,7 @@ jobs:
           # platform, so a shared tag would leave the two jobs racing to
           # overwrite a cache manifest describing layers the other cannot use.
           #
-          # Cache writes come only from manual dispatches on the fork candidate branch.
+          # Cache writes come only from manual dispatches on the fork's local production branch.
           #
           # image-manifest=true,oci-mediatypes=true is required by GHCR, which
           # rejects buildkit's default cache manifest media type.
@@ -205,7 +205,7 @@ jobs:
 
   merge:
     name: Merge, sign and scan
-    if: github.repository == 'deployHuman/accounted' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/booking/voucher-saldo-history-candidate'
+    if: github.repository == 'deployHuman/accounted' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/booking/local-prod'
     runs-on: ubuntu-latest
     needs: build
     permissions:
