@@ -1,5 +1,6 @@
 import type { Extension, ExtensionContext } from '@/lib/extensions/types'
 import { routeClassifiedDocument } from './lib/route-from-arkiv'
+import { ExternalIntakeAddressSchema, getExternalIntakeAddress, saveExternalIntakeAddress } from './lib/external-intake-address'
 import { isArkivSectionEnabled } from '@/lib/arkiv/flag'
 import { isInflowSorterEnabled } from '@/lib/env/inflow-sorter-switch'
 import { INBOX_ITEM_SORTED_PLACE } from '@/lib/intake/sorted-place'
@@ -1288,18 +1289,18 @@ export const invoiceInboxExtension: Extension = {
       method: 'GET',
       path: '/inbox/address',
       handler: async (_request: Request, ctx: ExtensionContext) => {
-        const domain = process.env.RESEND_INBOUND_DOMAIN
-        if (!domain) {
-          // An install without inbound email is a setting, not an outage: a
-          // 503 here counted every page view as a server error. No address
-          // exists and none can be created, so callers offer neither.
-          return NextResponse.json({ data: { address: null, configured: false } })
-        }
-
         try {
+          const externalAddress = await getExternalIntakeAddress(ctx.supabase, ctx.companyId)
+          if (externalAddress) {
+            return NextResponse.json({ data: { source: 'external', address: externalAddress } })
+          }
+          const domain = process.env.RESEND_INBOUND_DOMAIN
+          if (!domain) {
+            return NextResponse.json({ data: { source: 'unconfigured', address: null } })
+          }
           const inbox = await getActiveInbox(ctx.supabase, ctx.companyId)
           if (!inbox) {
-            return NextResponse.json({ error: 'No active inbox' }, { status: 404 })
+            return NextResponse.json({ error: 'No active inbox', code: 'INBOX_NOT_PROVISIONED' }, { status: 404 })
           }
           // Read alongside, never a reason to fail the address: null when unread.
           const [previous, company] = await Promise.all([
@@ -1312,6 +1313,7 @@ export const invoiceInboxExtension: Extension = {
           const companyName = (company.data as { name?: string } | null)?.name
           return NextResponse.json({
             data: {
+              source: 'resend',
               address: composeInboxAddress(inbox.local_part, domain),
               local_part: inbox.local_part,
               status: inbox.status,
@@ -1333,6 +1335,25 @@ export const invoiceInboxExtension: Extension = {
       },
     },
 
+    // Save or clear display-only configuration, never a native mail route.
+    {
+      method: 'PUT',
+      path: '/inbox/external-address',
+      requireAdmin: true,
+      handler: async (request: Request, ctx: ExtensionContext) => {
+        const parsed = await validateBody(request, ExternalIntakeAddressSchema)
+        if (!parsed.success) return parsed.response
+
+        try {
+          await saveExternalIntakeAddress(ctx.supabase, ctx.companyId, parsed.data.address)
+          return NextResponse.json({ data: { address: parsed.data.address } })
+        } catch (err) {
+          ctx.log.error('external intake address save failed', toError(err))
+          return NextResponse.json({ error: 'Failed to save external intake address' }, { status: 500 })
+        }
+      },
+    },
+
     // ── Rotate inbox address (admin/owner only) ─────────────
     // No body: a new address, every old one stops (410). keep_previous: a new
     // address with the company's current name while the old one keeps
@@ -1342,11 +1363,6 @@ export const invoiceInboxExtension: Extension = {
       method: 'POST',
       path: '/inbox/rotate',
       handler: async (request: Request, ctx: ExtensionContext) => {
-        const domain = process.env.RESEND_INBOUND_DOMAIN
-        if (!domain) {
-          return NextResponse.json({ error: 'RESEND_INBOUND_DOMAIN not configured' }, { status: 503 })
-        }
-
         const raw = await request.text().catch(() => '')
         let body: unknown = {}
         if (raw.trim()) {
@@ -1365,6 +1381,13 @@ export const invoiceInboxExtension: Extension = {
         if (!isAdmin) return NextResponse.json({ error: 'Behörighet saknas.' }, { status: 403 })
 
         try {
+          if (await getExternalIntakeAddress(ctx.supabase, ctx.companyId)) {
+            return NextResponse.json({ error: 'The intake address is managed externally' }, { status: 409 })
+          }
+          const domain = process.env.RESEND_INBOUND_DOMAIN
+          if (!domain) {
+            return NextResponse.json({ error: 'RESEND_INBOUND_DOMAIN not configured' }, { status: 503 })
+          }
           const newInbox = keepPrevious
             ? await renameCompanyInbox(ctx.supabase, ctx.companyId)
             : await rotateCompanyInbox(ctx.supabase, ctx.companyId)
@@ -1410,6 +1433,9 @@ export const invoiceInboxExtension: Extension = {
         const localPart = at === -1 ? address : address.slice(0, at)
 
         try {
+          if (await getExternalIntakeAddress(ctx.supabase, ctx.companyId)) {
+            return NextResponse.json({ error: 'The intake address is managed externally' }, { status: 409 })
+          }
           const stopped = await stopPreviousInbox(ctx.supabase, ctx.companyId, localPart)
           if (!stopped) {
             return NextResponse.json({ error: 'Adressen finns inte bland bolagets tidigare adresser.' }, { status: 404 })
