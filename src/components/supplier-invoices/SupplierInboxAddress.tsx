@@ -16,10 +16,8 @@ import { tagInboxAddress } from '@/lib/documents/inbox-address'
  * The `+lev` variant is shown so a forwarded invoice arrives already declared
  * as a supplier invoice.
  *
- * The invoice-inbox route is the gate: it answers non-OK when the extension
- * is off, the install has no inbound domain or the company has no active
- * inbox, and in every one of those cases there is no address to give out, so
- * nothing renders.
+ * The tag is only understood by native intake. Don't invent a variant of
+ * an externally managed address.
  */
 export function SupplierInboxAddress() {
   const t = useTranslations('supplier_invoices')
@@ -32,7 +30,9 @@ export function SupplierInboxAddress() {
       .then((res) => (res.ok ? res.json() : null))
       .then((json) => {
         const base = json?.data?.address
-        if (!cancelled && typeof base === 'string') setAddress(tagInboxAddress(base, 'lev'))
+        if (!cancelled && json?.data?.source === 'resend' && typeof base === 'string') {
+          setAddress(tagInboxAddress(base, 'lev'))
+        }
       })
       .catch(() => {}) // no address read: the hint is left out
     return () => {

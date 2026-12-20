@@ -535,6 +535,8 @@ const RECEIPTS_AND_DOCUMENTS: PackageDoors = {
     'PATCH /api/inkorg/portals/:id',
     'DELETE /api/inkorg/portals/:id',
     'POST /api/extensions/ext/invoice-inbox/inbox/rotate',
+    // Display-only settings do not connect a mailbox or start document intake.
+    'PUT /api/extensions/ext/invoice-inbox/inbox/external-address',
     // Stopping an earlier address closes a way in; it starts nothing.
     'POST /api/extensions/ext/invoice-inbox/inbox/previous/stop',
     'DELETE /api/extensions/ext/invoice-inbox/items/:id',

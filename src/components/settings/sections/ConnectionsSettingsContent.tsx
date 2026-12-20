@@ -372,8 +372,8 @@ export function ConnectionsSettingsContent() {
   // the sources chip on the inbox page, so a person setting up a forwarding
   // rule from their own kvitto@ mailbox looked here and found nothing.
   // undefined while loading, null when the company has none yet (404), and
-  // the row stays out when the install receives no email (configured: false)
-  // or the address read failed.
+  // the row stays out when there is no native intake address (unconfigured,
+  // external or failed read).
   const [inboxAddress, setInboxAddress] = useState<string | null | undefined>(undefined)
   const [inboxAddressReadable, setInboxAddressReadable] = useState(true)
   useEffect(() => {
@@ -383,10 +383,11 @@ export function ConnectionsSettingsContent() {
       .then(async (res) => {
         if (cancelled) return
         if (res.ok) {
-          const body = (await res.json()) as { data?: { address?: string | null; configured?: boolean } }
+          const body = (await res.json()) as { data?: { source?: string; address?: string } }
+          // This legacy row describes native forwarding. External setup lives in Vägar in.
           if (cancelled) return
-          if (body.data?.configured === false) setInboxAddressReadable(false)
-          else setInboxAddress(body.data?.address ?? null)
+          if (body.data?.source === 'resend') setInboxAddress(body.data.address ?? null)
+          else setInboxAddressReadable(false)
           return
         }
         if (res.status === 404) setInboxAddress(null)

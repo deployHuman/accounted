@@ -69,6 +69,7 @@ import { createClient } from '@/lib/supabase/client'
 import { subscribeAsUser } from '@/lib/supabase/realtime-subscribe'
 import { fetchWithTimeout } from '@/lib/http/fetch-with-timeout'
 import { copyInboxAddress, type AddressCopyState } from '@/components/extensions/general/inbox-address-copy'
+import { readIntakeAddress, type IntakeAddress } from '@/components/extensions/general/intake-address'
 import { useAssistantAvailable, useAssistantChatEnabled, useCapability, useCompanyOptional } from '@/contexts/CompanyContext'
 import { EInvoicePreview } from '@/components/inkorg/EInvoicePreview'
 import { RemovedItemsLink } from '@/components/inkorg/RemovedItems'
@@ -266,12 +267,6 @@ interface InboxItem {
   fileName?: string
 }
 
-interface InboxAddress {
-  address: string
-  local_part: string
-  status: string
-}
-
 // One received mail per inbox, from the InboundMailReceived history event
 // the inbound webhook appends (#2181). Sender, subject and address are
 // deliberately absent from the event (processing_history is outside the
@@ -458,6 +453,7 @@ const WorkspaceSkeleton = InvoiceInboxSkeleton
 export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
   const { toast } = useToast()
   const t = useTranslations('inbox_workspace')
+  const tInkorg = useTranslations('inkorg')
   const tArkiv = useTranslations('arkiv')
   const tNav = useTranslations('nav')
   const tStart = useTranslations('start_cards')
@@ -542,14 +538,14 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
   // paint its outcome (a detail snapshot, a URL, or an error) onto the pane.
   const detailRequestRef = useRef(0)
   const docRequestRef = useRef(0)
-  const [inboxAddress, setInboxAddress] = useState<InboxAddress | null>(null)
+  const [addressRead, setAddressRead] = useState<{ companyId: string | null; result: IntakeAddress | 'failed' } | null>(null)
+  const addressRequestRef = useRef(0)
+  const address = addressRead?.companyId === companyId ? addressRead.result : null
+  const inboxAddress = address && address !== 'failed' && 'address' in address ? address : null
+  const addressLoadFailed = address === 'failed'
+  const canActivateAddress = address && address !== 'failed' && address.source === 'not_provisioned'
+  const addressUnconfigured = address && address !== 'failed' && address.source === 'unconfigured'
   const { dialogProps: rotateDialogProps, confirm: confirmRotate } = useDestructiveConfirm()
-  // We asked for the inbox address and did not get an answer we can trust
-  // (5xx, network, unparseable). Distinct from a 404, which honestly means no
-  // address is provisioned yet.
-  const [addressLoadFailed, setAddressLoadFailed] = useState(false)
-  // The install receives no email: no address, and none to activate.
-  const [addressUnconfigured, setAddressUnconfigured] = useState(false)
   const [isUploading, setIsUploading] = useState(false)
   const [isDeleting, setIsDeleting] = useState(false)
   const [isRotating, setIsRotating] = useState(false)
@@ -625,38 +621,24 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
   }, [])
 
   const fetchInboxAddress = useCallback(async () => {
+    const requestId = ++addressRequestRef.current
+    let result: IntakeAddress | 'failed'
     try {
-      const res = await fetch('/api/extensions/ext/invoice-inbox/inbox/address')
-      if (res.ok) {
-        const { data } = await res.json()
-        const unconfigured = data?.configured === false
-        setInboxAddress(unconfigured ? null : data)
-        setAddressUnconfigured(unconfigured)
-        setAddressLoadFailed(false)
-        return
-      }
-      // 404 is the honest "no inbox provisioned yet" answer, so the activate
-      // button is the right thing to offer. An install without an inbound
-      // domain is not this case: it answers 200 with configured: false above,
-      // because a missing domain is a setting, not an error. A 5xx here is
-      // therefore a real server error, and 500 stays reserved for those.
-      // Anything else (an HTML error page, a network failure) leaves us not
-      // knowing whether an address exists, and offering "Aktivera
-      // inkorgsadress" there is not just wrong copy: handleRotateAddress skips
-      // its confirm dialog when inboxAddress is null, so one click would
-      // silently retire a live address that suppliers and forwarding rules
-      // already point at.
-      setInboxAddress(null)
-      setAddressLoadFailed(res.status !== 404)
+      result = await readIntakeAddress()
     } catch {
-      setAddressLoadFailed(true)
+      result = 'failed'
     }
-  }, [])
+    if (requestId === addressRequestRef.current) setAddressRead({ companyId, result })
+  }, [companyId])
 
   useEffect(() => {
     fetchItems()
+  }, [fetchItems])
+
+  useEffect(() => {
     fetchInboxAddress()
-  }, [fetchItems, fetchInboxAddress])
+    return () => { addressRequestRef.current++ }
+  }, [fetchInboxAddress])
 
   // Realtime: refetch when any invoice_inbox_items row changes for this
   // company. The inbox is routinely resolved "out of band": the in-app agent
@@ -1446,14 +1428,12 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
   // ── Inbox address ──────────────────────────────────────────
 
   const handleRotateAddress = useCallback(async () => {
-    // Confirm whenever an address may already exist: either we hold one, or the
-    // read failed and we cannot rule one out. Rotating retires the old address,
-    // and suppliers plus forwarding rules already point at it, so the one case
-    // that must never skip this dialog is the one where we are unsure.
+    // Only a native address or a confirmed native absence permits rotation.
+    if (!canActivateAddress && inboxAddress?.source !== 'resend') return
     // The rotate control sits one icon away from Copy, so a slip lands here.
     // An in-app dialog (not window.confirm) names the consequence and puts
     // the irreversible action on a destructive button.
-    if (inboxAddress || addressLoadFailed) {
+    if (inboxAddress) {
       const ok = await confirmRotate({
         title: t('rotate_confirm_title'),
         description: t('rotate_confirm_description'),
@@ -1470,8 +1450,7 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
       })
       if (!res.ok) throw await resolveFailure(res)
       const json = await res.json()
-      setInboxAddress(json.data)
-      setAddressLoadFailed(false)
+      await fetchInboxAddress()
       toast({ title: 'Ny adress skapad', description: json.data.address })
     } catch (err) {
       toast({
@@ -1482,7 +1461,7 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
     } finally {
       setIsRotating(false)
     }
-  }, [toast, inboxAddress, addressLoadFailed, confirmRotate, t])
+  }, [toast, inboxAddress, canActivateAddress, confirmRotate, fetchInboxAddress, t])
 
   // ── Render ─────────────────────────────────────────────────
 
@@ -1542,7 +1521,9 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
                 {t('address_load_failed')}
               </AttnLine>
             </div>
-          ) : addressUnconfigured ? null : (
+          ) : addressUnconfigured ? (
+            <span className="text-xs text-muted-foreground">{tInkorg('address_not_configured')}</span>
+          ) : canActivateAddress ? (
             <Button
               variant="outline"
               onClick={handleRotateAddress}
@@ -1552,7 +1533,7 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
               {!isRotating && <EnvelopeIcon className="h-3.5 w-3.5" />}
               Aktivera inkorgsadress
             </Button>
-          )}
+          ) : null}
         </div>
         <div className="flex items-center gap-2 shrink-0">
           {/* The inbox route's own list (lib/documents/upload-types): no
@@ -1623,25 +1604,30 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
           here is configuration; that still lives in Inställningar. */}
       {sourcesOpen && (
         <div className="border-b bg-muted/20 text-xs">
+          {addressUnconfigured && (
+            <p className="border-b-hairline px-4 py-2 text-muted-foreground">{tInkorg('address_not_configured')}</p>
+          )}
           {inboxAddress && (
-            <div className="flex items-center gap-3 px-4 py-2 border-b-hairline">
+            <div className="flex flex-wrap items-center gap-3 px-4 py-2 border-b-hairline">
               <EnvelopeIcon className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
               {/* The address once, where the copy button is. Plus-addressing
                   (#2129) as a rule, not spelled out per variant: the tag is
                   the only part that changes. */}
               <InboxAddressBar
                 address={inboxAddress.address}
-                onRotate={handleRotateAddress}
+                onRotate={inboxAddress.source === 'resend' ? handleRotateAddress : undefined}
                 isRotating={isRotating}
               />
-              <span className="min-w-0 flex-1 truncate text-muted-foreground">{t('address_plus_hint')}</span>
+              <span className="min-w-0 flex-1 text-muted-foreground">
+                {inboxAddress.source === 'external' ? tInkorg('address_external_note') : t('address_plus_hint')}
+              </span>
             </div>
           )}
 
           {/* Every mail that reached the address (#2181), whatever became of
               it: filed, duplicate, rejected, failed. This is where "I mailed
               it and it is not there" gets an answer instead of a shrug. */}
-          {inboxAddress && (
+          {inboxAddress?.source === 'resend' && (
             <details
               className="group border-b-hairline"
               onToggle={(e) => {
@@ -1991,7 +1977,7 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
               onUploadClick={() => fileInputRef.current?.click()}
               // Only offer activation when we know there is nothing to retire:
               // a failed address read is not a "you have no address yet".
-              onActivateInbox={inboxAddress || addressLoadFailed || addressUnconfigured ? null : handleRotateAddress}
+              onActivateInbox={canActivateAddress ? handleRotateAddress : null}
               isActivating={isRotating}
             />
           )}
@@ -2305,7 +2291,7 @@ function InboxAddressBar({
   isRotating,
 }: {
   address: string
-  onRotate: () => void
+  onRotate?: () => void
   isRotating: boolean
 }) {
   const t = useTranslations('inbox_workspace')
@@ -2323,6 +2309,7 @@ function InboxAddressBar({
     <div className="flex flex-col min-w-0">
       <div className="flex items-center gap-2 min-w-0">
         <code
+          data-ph-mask=""
           className={cn(
             'select-all font-mono text-xs text-muted-foreground min-w-0',
             // With no clipboard, reading the address off the screen is the only
@@ -2347,7 +2334,7 @@ function InboxAddressBar({
             <Square2StackIcon className="h-3.5 w-3.5" />
           )}
         </button>
-        <button
+        {onRotate && <button
           type="button"
           className="text-muted-foreground hover:text-foreground shrink-0"
           onClick={onRotate}
@@ -2360,7 +2347,7 @@ function InboxAddressBar({
           ) : (
             <ArrowUturnLeftIcon className="h-3.5 w-3.5" />
           )}
-        </button>
+        </button>}
       </div>
       {/* Always mounted so the sentence is announced when it appears, not
           merely inserted. */}
