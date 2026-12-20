@@ -31,13 +31,19 @@ are deliberately **not** in this public repository. They live in SmartBomhus
 
 | Branch | Base | Purpose | Pushed to |
 |---|---|---|---|
-| `main` | mirror of `upstream/main` | clean upstream mirror; only ever fast-forwarded | fork |
+| `upstream-mirror` | mirror of `upstream/main` | clean upstream mirror; only ever fast-forwarded | fork |
 | `deployhuman/main` | `upstream/main` + fork docs/tooling | the fork's home: agent, skills, docs, scripts | fork |
-| `fix/*`, `feat/*` | `upstream/main` | one focused change each, shaped as a future upstream PR; no fork-only files | fork (PR to fork `main` for CI), later upstream |
+| `fix/*`, `feat/*` | `upstream/main` | one focused change each, shaped as a future upstream PR; no fork-only files | fork (PR to `upstream-mirror` for CI), later upstream |
 | `booking/*-candidate` | feature branch(es) + fork packaging commit | deployable image for our instance | fork (manual image build) |
 
 `deployhuman/main` is the fork's GitHub default branch, so PRs that should run
-CI against the upstream mirror must pass `--base main` explicitly.
+CI against the upstream mirror must pass `--base upstream-mirror` explicitly.
+
+The mirror branch is deliberately **not** named `main`: upstream's workflows
+trigger on pushes to `main` (CI, CodeQL, docker-publish to `ghcr.io/erp-mafia`,
+deploy-production, ...), and in a fork those push runs either fail on missing
+registry/secret access or are skipped. Pushing the mirror to `upstream-mirror`
+keeps them from firing.
 
 Rules:
 

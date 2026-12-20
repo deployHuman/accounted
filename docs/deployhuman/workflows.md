@@ -8,8 +8,9 @@ for each one.
 
 ```bash
 git fetch upstream && git fetch origin
-# Fork main is a pure mirror: fast-forward only.
-git push origin upstream/main:refs/heads/main      # approval-gated
+# The fork mirror is a pure fast-forward branch, not named main (upstream's
+# push-to-main workflows would otherwise run in the fork).
+git push origin upstream/main:refs/heads/upstream-mirror      # approval-gated
 # Bring the fork home branch forward.
 git switch deployhuman/main && git merge --ff-only upstream/main || git merge upstream/main
 ```
@@ -62,11 +63,11 @@ git worktree add ../Accounted-Booking-worktrees/<branch> -b <fix|feat>/<slug> up
 
 ## 3. Run CI on the fork
 
-Push the branch and open a PR **against the fork's `main`** (not upstream):
+Push the branch and open a PR **against the fork's `upstream-mirror`** (not upstream):
 
 ```bash
 git push -u origin <branch>                                   # approval-gated
-gh pr create -R deployHuman/accounted --base main --head <branch> --draft   # approval-gated
+gh pr create -R deployHuman/accounted --base upstream-mirror --head <branch> --draft   # approval-gated
 gh pr checks <n> -R deployHuman/accounted
 ```
 
