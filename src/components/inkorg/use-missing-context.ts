@@ -17,6 +17,7 @@ async function readAddress(): Promise<string | null> {
     // The automatic hint tells users to forward mail. Only suggest native intake here.
     return json.data?.source === 'resend' ? json.data.address || null : null
   } catch {
+    // null: the route hint is left out (see useMissingContext)
     return null
   }
 }
@@ -30,6 +31,7 @@ async function readWhatsappLinked(): Promise<boolean> {
     const json = (await res.json()) as { data?: { linked?: boolean } }
     return json.data?.linked === true
   } catch {
+    // false: the photo hint leaves WhatsApp out (see useMissingContext)
     return false
   }
 }
@@ -41,6 +43,7 @@ async function readHandoff(): Promise<AiHandoff | null> {
     const json = (await res.json()) as { data?: { clients?: AiClient[] } }
     return json.data ? { clients: json.data.clients ?? [] } : null
   } catch {
+    // null: the AI button is left out (see useMissingContext)
     return null
   }
 }
