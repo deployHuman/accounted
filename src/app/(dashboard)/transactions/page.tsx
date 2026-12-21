@@ -36,7 +36,7 @@ import {
   txSortOrder,
   type TxSort,
   type TxWindowEdge,
-} from '@/lib/transactions/list-sort'
+} from '@/lib/lists/list-sort'
 import {
   SKATTEKONTO_ACCOUNT_DEFAULT,
   isSkattekontoLedgerAccount,
@@ -188,11 +188,12 @@ interface SuggestCategoriesAnswer {
 }
 import { isImportedTransaction } from '@/lib/transactions/origin'
 import { HISTORY_FILTER_PARAM, historyFilterFromParam } from '@/lib/transactions/history-filter'
+import { BOOK_PER_DAY_PARAM, bulkBookable, isBookPerDayVisit, nextBookingDay } from '@/lib/transactions/book-per-day'
 import { computeJeUnderlagStatus, type JeUnderlagStatus } from '@/lib/transactions/underlag-status'
 import { countUnderlagForJournalEntries } from '@/lib/core/documents/underlag-counts'
 import { withLivePointer } from '@/lib/transactions/is-booked'
 import { isWithinBounds, resolvePeriodBounds } from '@/lib/transactions/period-filter'
-import { bankRowMatchesSearch, readSearchPages, rowSearchQuery, skattekontoRowMatchesSearch } from '@/lib/transactions/row-search'
+import { bankRowMatchesSearch, readSearchPages, rowSearchQuery, skattekontoRowMatchesSearch } from '@/lib/lists/row-search'
 import { bankRowInSource, countInboxScope, inboxRowsOnScreen, skattekontoInSource } from '@/lib/transactions/inbox-scope'
 
 // Every list fetch embeds the junction so a row split over several verifikat
@@ -435,6 +436,7 @@ export default function TransactionsPage() {
   const [matchDialogOpen, setMatchDialogOpen] = useState(false)
   const [selectedTransaction, setSelectedTransaction] = useState<TransactionWithInvoice | null>(null)
   const [isConfirmingMatch, setIsConfirmingMatch] = useState(false)
+  const [isDismissingSuggestion, setIsDismissingSuggestion] = useState(false)
   // The match refused a booked row (MATCH_SI_TX_ALREADY_BOOKED,
   // MATCH_INVOICE_TX_ALREADY_BOOKED): the dialog's soft block, for the row it
   // was refused for.
@@ -3374,6 +3376,66 @@ export default function TransactionsPage() {
     openInvoiceMatchPicker(tx)
   }
 
+  // The row pays no registered invoice: the category picker, as from the
+  // row's Kategori cell. The suggestion stays until it is dismissed.
+  function handleBookWithoutMatch() {
+    const tx = selectedTransaction
+    if (!tx) return
+    setMatchDialogOpen(false)
+    setMatchAlreadyBooked(null)
+    openCategoryDialog(tx)
+  }
+
+  // The suggested supplier invoice is not what the row paid: clear it, and it
+  // is not suggested for the row again. The row stays to be booked.
+  async function handleDismissSupplierSuggestion() {
+    const tx = selectedTransaction
+    const supplierInvoiceId = tx?.potential_supplier_invoice_id
+    if (!tx || !supplierInvoiceId) return
+    setIsDismissingSuggestion(true)
+    try {
+      const response = await fetch(`/api/transactions/${tx.id}/dismiss-supplier-suggestion`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ supplier_invoice_id: supplierInvoiceId }),
+      })
+      const payload = await response.json()
+      if (!response.ok) {
+        toast({
+          title: t('review_reject_failed'),
+          description: getErrorMessage(payload, { context: 'transaction' }),
+          variant: 'destructive',
+        })
+        return
+      }
+      // Att bokföra's cached read still offers the pair, with a one-press confirm.
+      forgetToBookRows()
+      setTransactions((prev) =>
+        prev.map((row) =>
+          row.id === tx.id && row.potential_supplier_invoice_id === supplierInvoiceId
+            ? { ...row, potential_supplier_invoice_id: null, potential_supplier_invoice: undefined }
+            : row,
+        ),
+      )
+      setMatchDialogOpen(false)
+      if (payload.data?.cleared === false) {
+        // Changed in another tab since the list was read: show what the row holds now.
+        toast({ title: t('suggestion_dismiss_changed') })
+        void refreshTransactions()
+        return
+      }
+      toast({ title: t('suggestion_dismissed_title'), description: t('suggestion_dismissed_description') })
+    } catch (error) {
+      toast({
+        title: t('review_reject_failed'),
+        description: getErrorMessage(error, { context: 'transaction' }),
+        variant: 'destructive',
+      })
+    } finally {
+      setIsDismissingSuggestion(false)
+    }
+  }
+
   function openInvoiceMatchPicker(transaction: TransactionWithInvoice) {
     if (transaction.amount >= 0) {
       setInvoicePickerTransaction(transaction)
@@ -3399,13 +3461,33 @@ export default function TransactionsPage() {
     () => transactions.filter((t) => selectedIds.has(t.id)),
     [transactions, selectedIds],
   )
-  const bulkBookEligible = useMemo(() => {
-    if (selectedTransactions.length < 2) return false
-    const first = selectedTransactions[0]!
-    return selectedTransactions.every(
-      (t) => t.date === first.date && (t.amount > 0) === (first.amount > 0),
-    )
-  }, [selectedTransactions])
+  const bulkBookEligible = useMemo(() => bulkBookable(selectedTransactions), [selectedTransactions])
+
+  // Opened from the decision inbox to book this account's rows per day
+  // (lib/transactions/book-per-day.ts): the line over the list says how they
+  // are booked, and its button selects the next day Bokför i klump takes, so
+  // booking is one press away; once that day is booked it offers the next.
+  // Only while the page shows that account's unbooked rows.
+  const bookPerDay =
+    mode === 'inbox' &&
+    effectiveSourceFilter === urlSource &&
+    isBookPerDayVisit(urlSource, searchParams.get(BOOK_PER_DAY_PARAM)) &&
+    selectableInboxIds.length > 0
+  const nextDay = useMemo(
+    () =>
+      bookPerDay
+        ? (() => {
+            const rows = inboxItems.flatMap((item) => (item.source === 'bank' && !exitingIds.has(item.data.id) ? [item.data] : []))
+            // One set, one kind: a day's fees and payouts are never one samlingsverifikat. The kind is
+            // the row's proposal as the chip and Bokför read it (rowProposalFor, the one resolver).
+            const kinds = new Map(rows.map((row) => [row.id, rowProposalFor(row)?.template_id ?? null]))
+            return nextBookingDay(rows, (row) => kinds.get(row.id) ?? null)
+          })()
+        : null,
+    // rowProposalFor follows the review's choices and the suggestions, which it reads.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [bookPerDay, exitingIds, inboxItems, reviewChoices, templateSuggestions],
+  )
 
   async function handleBulkBookSuccess() {
     // Animate every selected tx out of the inbox, then refetch and clear
@@ -4784,6 +4866,27 @@ export default function TransactionsPage() {
         <AttnLine action={{ label: t('skv_ledger_attn_cta'), onClick: () => setSkvLinkAllOpen(true) }}>
           {t('skv_ledger_attn_body', { count: skvLedgerProposals ?? 0, skattekonto: skvAccount })}
         </AttnLine>
+      ) : bookPerDay && !previousSystemNotice ? (
+        // How the account's rows are booked, for a visit made to book them
+        // per day. After the lines about a failed read or the account's
+        // mapping; the previous system's line for this account wins, since
+        // those rows are booked there already.
+        <AttnLine
+          tone="info"
+          action={
+            nextDay && canWrite
+              ? {
+                  label: t(nextDay.direction === 'in' ? 'book_per_day_select_in' : 'book_per_day_select_out', {
+                    date: formatDate(nextDay.date),
+                    count: nextDay.ids.length,
+                  }),
+                  onClick: () => bankSelection.selectOnly(nextDay.ids),
+                }
+              : undefined
+          }
+        >
+          {t(nextDay ? 'book_per_day_line' : 'book_per_day_none')}
+        </AttnLine>
       ) : suggestionItems.length > 0 && mode !== 'review' ? (
         // Migrated-history review nudge. Max one attn line per page
         // (convention 6): the SKV reconnect line wins when both apply.
@@ -5223,6 +5326,8 @@ export default function TransactionsPage() {
         <InvoiceMatchDialog
           open
           onOpenChange={(open) => {
+            // The answer closes the dialog: closed before it, the answer would close the next row's.
+            if (isDismissingSuggestion) return
             setMatchDialogOpen(open)
             if (!open) setMatchAlreadyBooked(null)
           }}
@@ -5232,6 +5337,9 @@ export default function TransactionsPage() {
           onLinkToExisting={handleLinkToExistingVoucher}
           onSplitAcrossInvoices={handleSplitFromMatchDialog}
           onPickAnother={handlePickAnotherFromMatchDialog}
+          onDismissSuggestion={() => void handleDismissSupplierSuggestion()}
+          isDismissing={isDismissingSuggestion}
+          onBookWithoutMatch={handleBookWithoutMatch}
           alreadyBooked={matchAlreadyBooked && matchAlreadyBooked.transactionId === selectedTransaction?.id ? matchAlreadyBooked : null}
         />
       )}

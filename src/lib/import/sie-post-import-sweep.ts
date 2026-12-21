@@ -5,8 +5,10 @@ import {
   runUnattendedReconciliationSweep,
   toSweepSummary,
   type SieSweepSummary,
+  type UnattendedSweepOptions,
+  type UnattendedSweepResult,
 } from '@/lib/reconciliation/unattended-sweep'
-import { PENDING_WINDOW_MS, isBankSweepPending } from '@/lib/bookkeeping/sie-bank-sweep-pending'
+import { PENDING_WINDOW_MS, isBankSweepDue, type BankSweepReceipt } from '@/lib/bookkeeping/sie-bank-sweep-pending'
 import { moveBankAccountsToBooksLedgers } from '@/lib/bank-sync/ledger-from-books'
 import { fetchEntryLines, type EntryLinesQuery } from '@/lib/bookkeeping/entry-lines'
 import type { SIEJob } from './sie-job-contract'
@@ -45,9 +47,10 @@ import { runsSIEJobs } from './sie-jobs'
  * It can therefore never fail or roll back the import: every error is caught
  * here. The receipt on sie_imports.bank_sweep (claim, then record) makes it
  * durable and single-flight: a function that dies mid-sweep leaves a stale
- * claim that runPendingSIEBankSweeps takes over from the worker cron, and the
- * sweep is idempotent because it only ever selects rows that are still
- * unlinked.
+ * claim that runPendingSIEBankSweeps takes over from the worker cron, as does a
+ * sweep that did not finish (sweepEveryAccount) and a bank sweep after a bank
+ * sync or a bank file import that did not (reopenSIEBankSweep), and the sweep
+ * is idempotent because it only ever selects rows that are still unlinked.
  */
 
 const log = createLogger('sie-post-import-sweep')
@@ -63,8 +66,10 @@ export type SIEBankSweepJob = Pick<
   manifest?: SIEJob['manifest'] | null
   fiscal_year_start?: string | Date | null
   fiscal_year_end?: string | Date | null
+  /** Read only to nominate it: a receipt reopened later counts from its started_at. */
+  imported_at?: string | null
   /** The receipt as the caller read it, before this claim: names the attempt a failure spends. */
-  bank_sweep?: { state?: string; attempt?: number } | null
+  bank_sweep?: BankSweepReceipt | null
 }
 
 export interface SIEBankSweepReceipt extends SieSweepSummary {
@@ -125,6 +130,7 @@ export async function sweepBankRowsAfterSIEImport(
     claimed = true
 
     const year = fiscalYearOf(job)
+    const retry = attemptOf(job) > 1
     let receipt: SIEBankSweepReceipt
     if (job.mailed_file === true) {
       receipt = await sweepAfterMailedFile(supabase, job, year)
@@ -140,13 +146,15 @@ export async function sweepBankRowsAfterSIEImport(
         .gte('date', year.start)
         .lte('date', year.end)
       if (error) throw new Error(error.message)
-      if (!count) {
+      if (!count && !retry) {
         receipt = emptyReceipt('no_unlinked_bank_rows', year)
       } else {
         const actor = job.execution_actor_id ?? job.user_id
-        const moves = await moveBankAccountsToBooksLedgers(supabase, { companyId: job.company_id, userId: actor })
-        const window = moves.length > 0 ? {} : { dateFrom: year.start, dateTo: year.end }
-        const result = await runUnattendedReconciliationSweep(supabase, job.company_id, actor, window)
+        const { moves, stopped } = await moveBankAccountsToBooksLedgers(supabase, { companyId: job.company_id, userId: actor })
+        // A retry finds no move to make when the failed attempt made it, and
+        // nothing says whether it did: it covers the whole history too.
+        const window = moves.length > 0 || retry ? {} : { dateFrom: year.start, dateTo: year.end }
+        const result = await sweepEveryAccount(supabase, job, window, stopped)
         receipt = toSweepSummary(result, window)
       }
     }
@@ -183,7 +191,7 @@ export async function sweepBankRowsAfterSIEImport(
     // stale and the cron retries it ten minutes later; its last attempt
     // leaves the receipt "running" for good, so that one says it is final.
     // A failure before the claim spent no attempt: the next caller claims.
-    const attempt = claimed ? (job.bank_sweep?.attempt ?? 0) + 1 : null
+    const attempt = claimed ? attemptOf(job) : null
     log.error('post-import bank sweep failed; the import itself is unaffected', err instanceof Error ? err : new Error(String(err)), {
       alert: true,
       companyId: job.company_id,
@@ -194,6 +202,49 @@ export async function sweepBankRowsAfterSIEImport(
     })
     return null
   }
+}
+
+/** The attempt this caller's claim is, once it holds one. */
+function attemptOf(job: SIEBankSweepJob): number {
+  return (job.bank_sweep?.attempt ?? 0) + 1
+}
+
+/**
+ * The shared sweep goes on past an account whose run threw, and past a row
+ * whose link was refused, and only counts them (errors). The move before it
+ * never throws either, and says when it stopped: an account it did not move is
+ * read on a ledger account the books do not use. A recorded receipt is final,
+ * so those rows would never be matched: throwing instead leaves the claim for
+ * the cron to retry. What was linked stands, and is not considered again; a
+ * pair a person has turned down since is not proposed again. The last attempt
+ * is recorded with its errors, so that one broken account or row does not hold
+ * back the others' previous-system rows (hasPendingSIEBankSweep) for the rest
+ * of the day.
+ */
+async function sweepEveryAccount(
+  supabase: SupabaseClient,
+  job: SIEBankSweepJob,
+  options: UnattendedSweepOptions,
+  moveStopped = false,
+): Promise<UnattendedSweepResult> {
+  const attempt = attemptOf(job)
+  const result = await runUnattendedReconciliationSweep(supabase, job.company_id, job.execution_actor_id ?? job.user_id, {
+    ...options,
+    ...(attempt > 1 ? { skipRejectedPairs: true } : {}),
+  })
+  if (result.errors > 0 || moveStopped) {
+    const failure = new Error(
+      `bank sweep did not finish: ${result.failedAccounts} account(s) and ${result.errors - result.failedAccounts} link(s) failed${moveStopped ? ', a bank account was not moved' : ''}`,
+    )
+    if (attempt < SIE_BANK_SWEEP_MAX_ATTEMPTS) throw failure
+    log.error('post-import bank sweep gave up on an account; the import itself is unaffected', failure, {
+      alert: true,
+      companyId: job.company_id,
+      importId: job.id,
+      attempt,
+    })
+  }
+  return result
 }
 
 /**
@@ -219,7 +270,7 @@ async function sweepAfterMailedFile(
   const days = lines.map((line) => line.journal_entries?.entry_date).filter((day): day is string => !!day).sort()
   if (days.length === 0) return emptyReceipt('no_verifikat', year)
   const window = { dateFrom: days[0], dateTo: days[days.length - 1] }
-  const result = await runUnattendedReconciliationSweep(supabase, job.company_id, job.execution_actor_id ?? job.user_id, {
+  const result = await sweepEveryAccount(supabase, job, {
     ...window,
     ledgerAccounts: [...new Set(lines.map((line) => line.account_number))],
   })
@@ -257,7 +308,8 @@ async function withFiscalYearSource(
 /**
  * Cron recovery: finish the sweep for recently completed imports that have no
  * finished receipt (the function died after completion, or the claim went
- * stale mid-sweep). The claim RPC decides who runs; this only nominates.
+ * stale mid-sweep), and for any import whose receipt a bank sweep reopened
+ * (isBankSweepDue). The claim RPC decides who runs; this only nominates.
  */
 export async function runPendingSIEBankSweeps(
   options: { supabase?: SupabaseClient; budgetMs?: number; limit?: number } = {},
@@ -279,15 +331,20 @@ export async function runPendingSIEBankSweeps(
     // only when its fiscal-year columns are empty.
     const { data, error } = await supabase
       .from('sie_imports')
-      .select('id, company_id, user_id, execution_actor_id, job_state, job_kind, mailed_file, fiscal_year_start, fiscal_year_end, bank_sweep')
+      .select('id, company_id, user_id, execution_actor_id, job_state, job_kind, mailed_file, fiscal_year_start, fiscal_year_end, imported_at, bank_sweep')
       .eq('job_state', 'completed')
       .eq('job_kind', 'import')
-      .gte('imported_at', since)
-      .order('imported_at')
+      .gte('updated_at', since)
+      // Most recently written first: the cap can then never leave out an
+      // import claimed, reopened or completed after a write to many old rows.
+      .order('updated_at', { ascending: false })
       .limit(200)
     if (error) throw new Error(error.message)
-    const pending = ((data ?? []) as Array<SIEBankSweepJob & { bank_sweep: { state?: string } | null }>)
-      .filter((row) => isBankSweepPending(row.bank_sweep))
+    const pending = ((data ?? []) as SIEBankSweepJob[])
+      .filter((row) => isBankSweepDue(row, since))
+      // Fewest attempts first: imports that keep failing never take every slot
+      // from one that has not been swept yet.
+      .sort((a, b) => (a.bank_sweep?.attempt ?? 0) - (b.bank_sweep?.attempt ?? 0))
       .slice(0, options.limit ?? 10)
     for (const row of pending) {
       if (Date.now() > deadline || !runsSIEJobs()) break

@@ -121,6 +121,26 @@ const BodySchema = z
     inbox_unsaved_seen: z
       .record(z.string().uuid(), z.string().datetime())
       .optional(),
+    // The Inkorg's start step answered by this person, per company:
+    // companyId -> ISO timestamp (lib/transactions/books-start-rows.ts).
+    // Merged per key like first_thing_closed.
+    inkorg_start_answered: z
+      .record(z.string().uuid(), z.string().datetime())
+      .optional(),
+    // The Inkorg's first-visit card about the sources closed by this person,
+    // per company: companyId -> ISO timestamp (lib/kallor/sources.ts).
+    // Merged per key like first_thing_closed.
+    kallor_intro_closed: z
+      .record(z.string().uuid(), z.string().datetime())
+      .optional(),
+    // The suggestion over Källor put off by this person, per company:
+    // companyId -> ISO timestamp. Merged per key like first_thing_closed.
+    kallor_hint_closed: z
+      .record(z.string().uuid(), z.string().datetime())
+      .optional(),
+    // The Inkorg's line about the pages it took in, closed (lib/worklist/
+    // inkorg-moved.ts). Plain top-level value, replaced by the spread.
+    inkorg_moved_seen: z.string().datetime().optional(),
     // One-time Discord invite card: when it was closed or used. Plain
     // top-level value, so the default spread below replaces it.
     discord_invite_dismissed_at: z.string().datetime().optional(),
@@ -232,6 +252,15 @@ function merged(current: UserUiState, { look, ...patch }: UiStatePatch): UserUiS
       : {}),
     ...(patch.inbox_unsaved_seen
       ? { inbox_unsaved_seen: { ...current.inbox_unsaved_seen, ...patch.inbox_unsaved_seen } }
+      : {}),
+    ...(patch.inkorg_start_answered
+      ? { inkorg_start_answered: { ...current.inkorg_start_answered, ...patch.inkorg_start_answered } }
+      : {}),
+    ...(patch.kallor_intro_closed
+      ? { kallor_intro_closed: { ...current.kallor_intro_closed, ...patch.kallor_intro_closed } }
+      : {}),
+    ...(patch.kallor_hint_closed
+      ? { kallor_hint_closed: { ...current.kallor_hint_closed, ...patch.kallor_hint_closed } }
       : {}),
     ...(patch.setup_skipped
       ? { setup_skipped: { ...current.setup_skipped, ...patch.setup_skipped } }

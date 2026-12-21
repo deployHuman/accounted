@@ -18,14 +18,17 @@
 
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { Logger } from '@/lib/logger'
+import { unlinkedVerifikat } from '@/lib/invoices/unlinked-verifikat'
 import {
   PaymentProviderError,
   providerWriteOutcome,
   type PaymentCancelResult,
   type PaymentInitiationProvider,
   type PaymentPartyContext,
+  type ProviderPaymentState,
 } from '@/lib/payments/initiation/provider'
 import { PAYABLE_SUPPLIER_INVOICE_STATUSES } from '@/lib/payments/batch-eligibility'
+import { applyProviderState } from './apply-state'
 import { logPaymentOrderEvents, type PaymentOrderRow } from './types'
 
 const PAYABLE: ReadonlySet<string> = new Set(PAYABLE_SUPPLIER_INVOICE_STATUSES)
@@ -89,7 +92,28 @@ export async function releasePaymentOrder(
 }
 
 /**
- * Orders whose invoice no longer needs paying: paid, credited, reversed, gone, or reduced below the order.
+ * Orders whose invoice has a payment verifikat it does not know of: the money
+ * may have left already, so nothing more is sent until a person links or
+ * reverses it. Throws when the books cannot be read.
+ */
+export async function ordersAlreadyBooked(
+  supabase: SupabaseClient,
+  orders: ReadonlyArray<Pick<PaymentOrderRow, 'id' | 'company_id' | 'purpose' | 'supplier_invoice_id'>>,
+): Promise<Set<string>> {
+  const invoices = new Map<string, Set<string>>()
+  const ofInvoices = orders.filter((order) => order.purpose === 'supplier_invoice' && order.supplier_invoice_id)
+  for (const { company_id, supplier_invoice_id } of ofInvoices) {
+    invoices.set(company_id, (invoices.get(company_id) ?? new Set()).add(supplier_invoice_id!))
+  }
+  const booked = await Promise.all(
+    [...invoices].map(([companyId, ids]) => unlinkedVerifikat(supabase, companyId, [...ids], 'supplier_payment')),
+  )
+  return new Set(ofInvoices.filter((order) => booked.some((found) => found.has(order.supplier_invoice_id!))).map((order) => order.id))
+}
+
+/**
+ * Orders whose invoice no longer needs paying: paid, credited, reversed, gone, reduced below the order, or
+ * with its payment in the books already (ordersAlreadyBooked).
  * Only an order that pays a supplier invoice can be one. A skattekonto or salary payment has no invoice
  * that could close under it, so it stays payable here, in the signing and in the status sync alike
  * (release_payment_order sends it back to approved for the same reason).
@@ -108,11 +132,13 @@ export async function unpayableOrders(writer: SupabaseClient, orders: PaymentOrd
       (invoice) => [invoice.id, invoice],
     ),
   )
+  const booked = await ordersAlreadyBooked(writer, invoiceOrders)
   return new Set(
     invoiceOrders
       .filter((order) => {
         const invoice = order.supplier_invoice_id ? invoices.get(order.supplier_invoice_id) : undefined
         return (
+          booked.has(order.id) ||
           !invoice ||
           invoice.company_id !== order.company_id ||
           Boolean(invoice.is_credit_note) ||
@@ -268,6 +294,86 @@ export async function stopSigningOrders(
   return stopped
 }
 
+/** A payment the bank refused, and its reason as a code (FORMAT_ERROR, CREDITOR_ACCOUNT_INVALID). */
+export interface RefusedPayment {
+  id: string
+  code: string
+}
+
+/**
+ * Codes by which the bank fails a whole signing for what is in one of its
+ * payments, without saying which: Open Payments says to read each payment's
+ * status. Every other code is about the BankID or the signer.
+ */
+const REFUSED_FOR_A_PAYMENT: ReadonlySet<string> = new Set(['PAYMENT_FAILED', 'BASKET_PAYMENTS_PARTIALLY_REJECTED'])
+
+/** A reason as the provider writes its codes; anything else may be prose with a name in it, and is neither kept nor logged. */
+const REASON_CODE = /^[A-Z][A-Z0-9_]{2,63}$/
+
+/** The reads only explain an ending already made: past this long none is started, so the answer still reaches the person. */
+const REFUSED_READS_MS = 20_000
+/** A bank that has not answered this many of them is not asked about the rest. */
+const REFUSED_READS_FAILED_MAX = 3
+
+/**
+ * Which payments of a refused signing the bank refused, read from each
+ * payment's own status. Asked after the cancels: the one refused keeps its
+ * reason there when it is closed (CANC with FORMAT_ERROR), the others have
+ * none. A payment that cannot be read is left out.
+ *
+ * The bank may have left a cancel unconfirmed and still have closed the
+ * payment with its signing. The status it reports is then applied to the order
+ * it kept (applyProviderState, as the status sync does minutes later), so the
+ * order is not shown as on its way and what it pays can be paid again at once.
+ */
+async function refusedPayments(
+  writer: SupabaseClient,
+  actor: ReleaseActor & { companyId: string },
+  provider: PaymentInitiationProvider,
+  party: PaymentPartyContext,
+  batchId: string,
+  payments: ReadonlyArray<{ id: string; providerPaymentId: string; product: string; kept: boolean }>,
+): Promise<RefusedPayment[]> {
+  const refused: RefusedPayment[] = []
+  const until = Date.now() + REFUSED_READS_MS
+  let failed = 0
+  for (const payment of payments) {
+    if (Date.now() > until || failed >= REFUSED_READS_FAILED_MAX) break
+    try {
+      const state = await provider.getPaymentState(party, payment.providerPaymentId, payment.product)
+      const code = state.refusalCode
+      // A payment that only repeats how the signing failed is not the one it failed for.
+      if (code && !REFUSED_FOR_A_PAYMENT.has(code) && REASON_CODE.test(code)) refused.push({ id: payment.id, code })
+      if (payment.kept) await applyToKept(writer, actor, batchId, payment, state)
+    } catch (error) {
+      failed += 1
+      actor.log.warn('payment of a refused signing could not be read', { orderId: payment.id, code: error instanceof PaymentProviderError ? error.code : 'UNEXPECTED_ERROR' })
+    }
+  }
+  return refused
+}
+
+/** Applied only while the order still holds this very payment in this signing: a later payment of the order is another one. */
+async function applyToKept(
+  writer: SupabaseClient,
+  actor: ReleaseActor & { companyId: string },
+  batchId: string,
+  payment: { id: string; providerPaymentId: string },
+  state: ProviderPaymentState,
+): Promise<void> {
+  const { data, error } = await writer
+    .from('payment_orders')
+    .select('id')
+    .eq('id', payment.id)
+    .eq('company_id', actor.companyId)
+    .eq('batch_id', batchId)
+    .eq('provider_payment_id', payment.providerPaymentId)
+    .eq('status', 'submitted')
+    .maybeSingle()
+  if (error) throw error
+  if (data) await applyProviderState(writer, { id: payment.id, company_id: actor.companyId, status: 'submitted' }, state, actor.userId, actor.log)
+}
+
 /**
  * A signing whose BankID the bank reports failed (cancelled, abandoned,
  * expired, or refused for good): nobody signed, and the bank pays nothing
@@ -284,6 +390,10 @@ export async function stopSigningOrders(
  * order whose cancel the bank did not confirm keeps it as its reason
  * (provider_error_code): the bank may reject that payment later without
  * naming one, and the person then still sees why it failed.
+ *
+ * When the bank refused the signing for one of its payments
+ * (REFUSED_FOR_A_PAYMENT), the answer names that payment, and its history
+ * records the reason (refusedPayments).
  */
 export async function endFailedSigning(
   writer: SupabaseClient,
@@ -293,7 +403,7 @@ export async function endFailedSigning(
   signing: { batchId: string; authorisationId: string },
   orders: readonly PaymentOrderRow[],
   failure: { reason: string; detail: Record<string, unknown>; providerCode?: string | null },
-): Promise<StoppedSigning | null> {
+): Promise<(StoppedSigning & { refused: RefusedPayment[] }) | null> {
   const { data: ended } = await writer
     .from('payment_order_batches')
     .update({ status: 'failed' })
@@ -306,6 +416,8 @@ export async function endFailedSigning(
   await logPaymentOrderEvents(writer, [
     { company_id: actor.companyId, batch_id: signing.batchId, event_type: 'error', actor_user_id: actor.userId, detail: failure.detail },
   ], actor.log)
+  // What the bank holds, taken before the orders are let go: a released order no longer names its payment.
+  const payments = orders.flatMap((o) => (o.provider_payment_id ? [{ id: o.id, providerPaymentId: o.provider_payment_id, product: o.provider_payment_product ?? 'domestic' }] : []))
   const stopped = await stopSigningOrders(writer, actor, provider, party, signing.batchId, orders, failure.reason)
   if (failure.providerCode && stopped.kept.length > 0) {
     // Only while the order is still held unsigned: a status the bank gave since then has its own reason.
@@ -318,13 +430,31 @@ export async function endFailedSigning(
       .in('id', stopped.kept)
     if (error) actor.log.warn('the signing failure reason was not kept on its held orders', { batchId: signing.batchId, code: failure.providerCode })
   }
-  return stopped
+  if (!failure.providerCode || !REFUSED_FOR_A_PAYMENT.has(failure.providerCode)) return { ...stopped, refused: [] }
+
+  // Only the payments this ending let go or kept: one that moved on meanwhile is no longer this signing's.
+  const ours = new Set([...stopped.kept, ...stopped.released.map((r) => r.order.id)])
+  const refused = await refusedPayments(
+    writer,
+    actor,
+    provider,
+    party,
+    signing.batchId,
+    payments.filter((p) => ours.has(p.id)).map((p) => ({ ...p, kept: stopped.kept.includes(p.id) })),
+  )
+  if (refused.length > 0) {
+    await logPaymentOrderEvents(writer, refused.map(({ id, code }) => (
+      { company_id: actor.companyId, payment_order_id: id, batch_id: signing.batchId, event_type: 'error' as const, actor_user_id: actor.userId, detail: { code, stage: 'payment_refused' } }
+    )), actor.log)
+  }
+  return { ...stopped, refused }
 }
 
 /**
  * An order's payment waits unsigned at the bank and its invoice no longer
  * needs paying: cancel the payment there. A confirmed cancel cancels the
- * order (release_payment_order finds the invoice closed). A cancel that never
+ * order (release_payment_order finds the invoice closed), or lets it go back
+ * to approved when only the books say the invoice is paid. A cancel that never
  * reached the bank is tried again later ('retry'); any other answer holds the
  * order for a person ('held'), recorded as a cancel_requested event that the
  * status sync does not repeat.

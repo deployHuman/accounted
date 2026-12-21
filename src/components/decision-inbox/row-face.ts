@@ -45,6 +45,8 @@ export type RowAsk =
   | { kind: 'fold_feed'; count: number; since: string | null }
   /** Purchases whose invoices wait in one portal: how many. */
   | { kind: 'fold_portal'; count: number }
+  /** Bank rows the previous system already booked: how many, up to the day its books end. */
+  | { kind: 'fold_previous'; count: number; cutoff: string }
 
 export interface RowFace {
   /** The row's name; null when it has none (the list names it as Att bokföra does). */
@@ -144,6 +146,7 @@ export function rowFace(row: NextStepRow, sources: RowFaceSources): RowFace {
   if (subject.kind === 'fold') {
     const { fold } = subject
     if (fold.kind === 'portal') return { ...plain, ask: { kind: 'fold_portal', count: fold.members.length } }
+    if (fold.kind === 'previous') return { ...plain, ask: { kind: 'fold_previous', count: fold.members.length, cutoff: fold.cutoff } }
     const since = fold.members.reduce<string | null>((oldest, m) => (m.date && (!oldest || m.date < oldest) ? m.date : oldest), null)
     return { ...plain, ask: { kind: 'fold_feed', count: fold.members.length, since } }
   }
@@ -184,19 +187,13 @@ export function rowFace(row: NextStepRow, sources: RowFaceSources): RowFace {
 
 /**
  * The ask a shown group's rows have in common, said once over them instead of
- * on every row: the words at least half of the rows ask, when two or more do.
- * A row that asks something else still says it. Null when no ask is shared.
+ * on every row: only when every row that asks something asks the same, and
+ * two or more do. Lifted from half of the rows, it read as the whole group's
+ * question over rows that ask something else ("Vilken faktura krediterar
+ * den?" over a tax event). Null when no ask is shared by all.
  */
 export function sharedAsk(asks: readonly (string | null)[]): string | null {
-  const counts = new Map<string, number>()
-  for (const ask of asks) if (ask) counts.set(ask, (counts.get(ask) ?? 0) + 1)
-  let best: string | null = null
-  let bestCount = 0
-  for (const [ask, count] of counts) {
-    if (count > bestCount) {
-      best = ask
-      bestCount = count
-    }
-  }
-  return best !== null && bestCount >= 2 && bestCount * 2 >= asks.length ? best : null
+  const said = asks.filter((ask): ask is string => Boolean(ask))
+  if (said.length < 2) return null
+  return said.every((ask) => ask === said[0]) ? said[0] : null
 }

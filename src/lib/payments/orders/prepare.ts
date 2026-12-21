@@ -17,10 +17,11 @@
 import { randomUUID } from 'node:crypto'
 import type { OperationContext, OperationOutcome } from '@/lib/operations/types'
 import { evaluateForeignInvoiceForBank, evaluateInvoiceForBatch, type BatchExclusionReason } from '@/lib/payments/batch-eligibility'
+import { unlinkedVerifikat } from '@/lib/invoices/unlinked-verifikat'
 import { loadOpenProviderHandoffs } from '../provider-handoffs'
 import { holdFor, loadPayeeHolds } from '@/lib/payments/payee-alerts'
 import { openPaymentsDoor } from './switched-on'
-import { executionDateFor } from '@/lib/payments/bank-days'
+import { executionDateFor, executionDateTooFarAhead } from '@/lib/payments/bank-days'
 import { needsPlusgiroAccount } from '@/lib/payments/nordea-giro'
 import { formatForeignPayeeLabel, formatPayeeLabel, type SupplierPayee } from '@/lib/payments/supplier-payee'
 import { crossBorderPaymentsAdmitted } from './pilot'
@@ -53,7 +54,7 @@ export interface PreparePaymentOrdersInput {
   dryRun?: boolean
 }
 
-export type PrepareSkipReason = BatchExclusionReason | 'not_found' | 'in_payment_file' | 'already_in_payment' | 'at_payment_provider' | 'plusgiro_account_required'
+export type PrepareSkipReason = BatchExclusionReason | 'not_found' | 'in_payment_file' | 'already_in_payment' | 'at_payment_provider' | 'plusgiro_account_required' | 'payment_date_too_far_ahead'
 
 export interface PreparedOrderWarning {
   supplier_invoice_id: string
@@ -152,6 +153,9 @@ export async function preparePaymentOrders(
   if (input.executionDate && input.executionDate < input.today) {
     return { ok: false, code: 'VALIDATION_ERROR', details: { field: 'execution_date', reason: 'in_the_past' } }
   }
+  // One day asked for every invoice: refused as a whole. An invoice's own due date only skips that invoice, below.
+  const tooFarAhead = input.executionDate ? executionDateTooFarAhead(executionDateFor(input.executionDate, input.today), input.today) : null
+  if (tooFarAhead) return tooFarAhead
 
   const debtor = await loadDebtor(supabase, companyId, input.cashAccountId)
   if (!debtor.ok) return { ok: false, code: 'PAYMENT_ORDERS_ACCOUNT_NOT_PAYABLE', details: { reason: debtor.reason } }
@@ -215,8 +219,9 @@ export async function preparePaymentOrders(
   // (the unattested warning; a company without an attest step has none,
   // crm#1141): the same
   // reads the payment file makes, the second only when an invoice lacks attest.
-  const [attestBlocked, companyAttests, atProvider] = await Promise.all([
+  const [attestBlocked, paymentBooked, companyAttests, atProvider] = await Promise.all([
     PAYMENT_ATTEST_GATE.blockedInvoiceIds(supabase, companyId, ids),
+    unlinkedVerifikat(supabase, companyId, ids, 'supplier_payment'),
     invoices.some((invoice) => !invoice.approved_at) ? PAYMENT_ATTEST_GATE.attestsSupplierInvoices(supabase, companyId) : true,
     loadOpenProviderHandoffs(supabase, companyId, ids),
   ])
@@ -257,16 +262,20 @@ export async function preparePaymentOrders(
       const foreign = evaluateForeignInvoiceForBank(
         { ...invoice, remaining_amount: Number(invoice.remaining_amount), payee_hold: holdFor(payeeHolds, id) },
         supplier,
-        { today: input.today, attestBlocked, companyAttests },
+        { today: input.today, attestBlocked, paymentBooked, companyAttests },
       )
       if (!foreign.eligible) {
         skipped.push({ supplier_invoice_id: id, reason: foreign.reason })
         continue
       }
-      if (foreign.warnings.includes('unattested')) warnings.push({ supplier_invoice_id: id, code: 'unattested' })
-      alternatives.set(id, null)
       const wanted = input.executionDate ?? foreign.defaults.payment_date
       const executionDate = executionDateFor(wanted, input.today)
+      if (executionDateTooFarAhead(executionDate, input.today)) {
+        skipped.push({ supplier_invoice_id: id, reason: 'payment_date_too_far_ahead' })
+        continue
+      }
+      if (foreign.warnings.includes('unattested')) warnings.push({ supplier_invoice_id: id, code: 'unattested' })
+      alternatives.set(id, null)
       if (executionDate !== wanted) warnings.push({ supplier_invoice_id: id, code: 'date_moved', from: wanted, to: executionDate })
       payloads.push({
         supplier_invoice_id: id,
@@ -306,7 +315,7 @@ export async function preparePaymentOrders(
     const evaluation = evaluateInvoiceForBatch(
       { ...invoice, remaining_amount: Number(invoice.remaining_amount), payee_hold: holdFor(payeeHolds, id) },
       supplier,
-      { today: input.today, attestBlocked, companyAttests },
+      { today: input.today, attestBlocked, paymentBooked, companyAttests },
     )
     if (!evaluation.eligible) {
       skipped.push({ supplier_invoice_id: id, reason: evaluation.reason })
@@ -321,16 +330,20 @@ export async function preparePaymentOrders(
       skipped.push({ supplier_invoice_id: id, reason: 'plusgiro_account_required' })
       continue
     }
+    // The provider takes a banking day from tomorrow on: a weekend, a Swedish
+    // holiday or today itself is refused, so the date moves to the first day
+    // it will take. One too far ahead is never moved: the invoice waits.
+    const wantedDate = input.executionDate ?? evaluation.defaults.payment_date
+    const executionDate = executionDateFor(wantedDate, input.today)
+    if (executionDateTooFarAhead(executionDate, input.today)) {
+      skipped.push({ supplier_invoice_id: id, reason: 'payment_date_too_far_ahead' })
+      continue
+    }
     if (evaluation.warnings.includes('unattested')) warnings.push({ supplier_invoice_id: id, code: 'unattested' })
     if (evaluation.warnings.includes('ocr_invalid')) warnings.push({ supplier_invoice_id: id, code: 'ocr_invalid' })
     alternatives.set(id, payee.alternative ? formatPayeeLabel(payee.alternative) : null)
 
     const reference = evaluation.reference
-    // The provider takes a banking day from tomorrow on: a weekend, a Swedish
-    // holiday or today itself is refused, so the date moves to the first day
-    // it will take.
-    const wantedDate = input.executionDate ?? evaluation.defaults.payment_date
-    const executionDate = executionDateFor(wantedDate, input.today)
     if (executionDate !== wantedDate) warnings.push({ supplier_invoice_id: id, code: 'date_moved', from: wantedDate, to: executionDate })
     payloads.push({
       supplier_invoice_id: id,

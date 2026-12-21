@@ -1,6 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createLogger } from '@/lib/logger'
-import { roundOre } from '@/lib/money'
+import { roundOre, sumOre } from '@/lib/money'
 import { isCreditNoteDocument } from '@/lib/bookkeeping/credit-note-state'
 import { invoiceOpenAmount, type CreditNoteAgainstInvoice } from '@/lib/bookkeeping/invoice-open-amount'
 import { settleOriginalAfterPartialCredit } from '@/lib/bookkeeping/settle-original-after-credit'
@@ -8,6 +8,7 @@ import type { JournalEntry } from '@/types'
 import { scheduleCollectionForwardDrain } from '@/lib/collections/forward-hook'
 import { isPastDue, todayIsoStockholm } from '@/lib/dates/iso'
 import { resolveUnsettledStatus } from '@/lib/bookkeeping/supplier-invoice-rest-status'
+import { UnexplainedPaidStornoError } from '@/lib/bookkeeping/errors'
 
 const log = createLogger('payment-sync')
 
@@ -223,7 +224,8 @@ export async function syncInvoiceStatusFromPaymentEntry(
   if (!resolved) return
   if (options.requirePaymentRow && resolved.paymentRows.length === 0) return
   const paymentRowIds = resolved.paymentRows.map((r) => r.id)
-  // null when the entry has no payment row: cash entries book none.
+  // null when no payment row names the entry: some cash payments book none,
+  // and a verifikat whose answer was lost was never linked.
   const reversedAmount = resolved.paymentRows.length > 0
     ? roundOre(resolved.paymentRows.reduce((sum, r) => sum + Number(r.amount), 0))
     : null
@@ -231,6 +233,10 @@ export async function syncInvoiceStatusFromPaymentEntry(
     ...resolved.transactionIds,
     ...resolved.paymentRows.map((r) => r.transaction_id),
   ]
+  const release = async (invoiceColumn: 'invoice_id' | 'supplier_invoice_id') => {
+    await releaseLinkedTransactions(supabase, companyId, entryId, releaseTransactionIds, invoiceColumn)
+    if (reversedAmount === null) await releaseRowsLeftNamingInvoice(supabase, companyId, entry)
+  }
 
   if (entry.source_type.startsWith('supplier_invoice')) {
     // Column is `total`, not `total_amount` (supplier_invoices has never had a
@@ -242,7 +248,7 @@ export async function syncInvoiceStatusFromPaymentEntry(
     // as paid that was never paid.
     const { data: supplierInvoice, error: supplierInvoiceError } = await supabase
       .from('supplier_invoices')
-      .select('paid_amount, total, due_date, approved_at')
+      .select('paid_amount, total, due_date, approved_at, status')
       .eq('id', entry.source_id)
       .eq('company_id', companyId)
       .single()
@@ -267,12 +273,32 @@ export async function syncInvoiceStatusFromPaymentEntry(
     }
 
     if (supplierInvoice) {
-      // Same fallback semantics as the customer branch below: a cash payment
-      // (supplier_invoice_cash_payment) books no payment row and is only ever
-      // a FULL payment, so reverting the whole paid_amount is correct. The
-      // old `&& payment` guard skipped the restore entirely for cash
-      // reversals, leaving the supplier invoice deadlocked on 'paid'.
-      const paymentAmount = reversedAmount ?? supplierInvoice.paid_amount
+      // Same fallback semantics as the customer branch below. The old
+      // `&& payment` guard skipped the restore entirely for a cash payment
+      // without a row, leaving the supplier invoice deadlocked on 'paid'.
+      let paymentAmount = reversedAmount
+      if (paymentAmount === null) {
+        const unrowed = await paidWithoutRow(supabase, companyId, entry, supplierInvoice.paid_amount)
+        // Nothing paid on an invoice that is not paid (credited since, say):
+        // the restore would reopen it at its full total.
+        const neverPaid = unrowed === 0 && !['paid', 'partially_paid'].includes(supplierInvoice.status)
+        if (unrowed === 'nothing_to_revert' || neverPaid) {
+          await release('supplier_invoice_id')
+          return
+        }
+        if (unrowed === 'unread') return
+        // The invoice keeps what it cannot explain; only the bank row goes
+        // free (the DELETE route reaches this, the storno is refused first).
+        if (unrowed === 'unexplained') {
+          await release('supplier_invoice_id')
+          return
+        }
+        paymentAmount = unrowed
+      } else {
+        const counted = await countedOfRows(supabase, companyId, entry, supplierInvoice.paid_amount, paymentRowIds, paymentAmount)
+        if (counted === 'unread') return
+        paymentAmount = counted
+      }
       const unclampedPaid = roundOre(supplierInvoice.paid_amount - paymentAmount)
       // Clamped at zero on the invoice's own side: an invoice below zero (a
       // supplier's credit) is settled by rows below zero, so what is left of
@@ -288,21 +314,30 @@ export async function syncInvoiceStatusFromPaymentEntry(
             todayIsoStockholm(),
           )
 
-      const { error: supplierUpdateError } = await supabase
+      // Credited since, or its registration undone: nothing is left to pay
+      // whatever was paid on it. Only the paid amount goes back; undoing the
+      // credit (restoredAfterUncredit) reads the payment rows for the rest.
+      // delete_last_voucher does the same.
+      const closed = ['credited', 'reversed'].includes(supplierInvoice.status)
+      const restore = supabase
         .from('supplier_invoices')
         .update({
-          status: newStatus,
+          ...(closed ? {} : { status: newStatus, remaining_amount: newRemaining }),
           paid_amount: newPaidAmount,
-          remaining_amount: newRemaining,
           paid_at: null,
           payment_journal_entry_id: null,
         })
         .eq('id', entry.source_id)
         .eq('company_id', companyId)
+      const { data: restored, error: supplierUpdateError } = await (closed
+        ? restore.eq('status', supplierInvoice.status).select('id')
+        : restore)
+      // Its credit was undone in between: what was read no longer holds.
+      const movedOn = closed && !supplierUpdateError && restored?.length === 0
       // The row delete and bank release below are the rest of this restore:
       // without the restore they leave the invoice paid with nothing behind it.
-      if (supplierUpdateError) {
-        log.error('Failed to restore supplier invoice for payment reversal: aborting status sync', supplierUpdateError, {
+      if (supplierUpdateError || movedOn) {
+        log.error('Failed to restore supplier invoice for payment reversal: aborting status sync', supplierUpdateError ?? undefined, {
           companyId,
           journalEntryId: entryId,
           supplierInvoiceId: entry.source_id,
@@ -318,12 +353,12 @@ export async function syncInvoiceStatusFromPaymentEntry(
     // by entry id left it behind in the invoice's payment history.
     await deletePaymentRows(supabase, companyId, 'supplier_invoice_payments', paymentRowIds, entryId)
 
-    await releaseLinkedTransactions(supabase, companyId, entryId, releaseTransactionIds, 'supplier_invoice_id')
+    await release('supplier_invoice_id')
   } else {
     const { data: customerInvoice, error: customerInvoiceError } = await supabase
       .from('invoices')
       .select(
-        'paid_amount, total, due_date, deduction_total, deduction_reclaimed_total, credited_invoice_id, credit_notes:invoices!credited_invoice_id(status, creation_complete, total, deduction_total, paid_amount)',
+        'status, paid_amount, total, due_date, deduction_total, deduction_reclaimed_total, credited_invoice_id, credit_notes:invoices!credited_invoice_id(status, creation_complete, total, deduction_total, paid_amount)',
       )
       .eq('id', entry.source_id)
       .eq('company_id', companyId)
@@ -349,7 +384,9 @@ export async function syncInvoiceStatusFromPaymentEntry(
       // credit as owed again exactly when 1510 does. Without a row there is
       // no refund to undo.
       if (reversedAmount !== null) {
-        const restoredPaid = Math.min(0, roundOre(Number(customerInvoice.paid_amount ?? 0) - reversedAmount))
+        const counted = await countedOfRows(supabase, companyId, entry, customerInvoice.paid_amount, paymentRowIds, reversedAmount)
+        if (counted === 'unread') return
+        const restoredPaid = Math.min(0, roundOre(Number(customerInvoice.paid_amount ?? 0) - counted))
         const { error: creditNoteUpdateError } = await supabase
           .from('invoices')
           .update({ paid_amount: restoredPaid, paid_at: null })
@@ -367,12 +404,31 @@ export async function syncInvoiceStatusFromPaymentEntry(
         creditBackTo = (customerInvoice as { credited_invoice_id: string }).credited_invoice_id
       }
     } else if (customerInvoice) {
-      // For a partial reversal we take the exact amount from the payment row.
-      // The fallback (full paid_amount) only applies when no payment row exists:
-      // true for invoice_cash_payment, which is only ever booked on a FULL
-      // payment, so reverting the whole paid_amount is correct there. Guarding
-      // this keeps a future partial-cash path from over-reverting.
-      const paymentAmount = reversedAmount ?? customerInvoice.paid_amount
+      // For a partial reversal we take the exact amount from the payment row,
+      // as far as the invoice ever counted it. Without one, only what no other
+      // payment row accounts for goes back: the whole paid_amount for a
+      // payment that booked no row, nothing for a verifikat the invoice never
+      // counted.
+      let paymentAmount = reversedAmount
+      if (paymentAmount === null) {
+        const unrowed = await paidWithoutRow(supabase, companyId, entry, customerInvoice.paid_amount)
+        if (unrowed === 'nothing_to_revert') {
+          await release('invoice_id')
+          return
+        }
+        if (unrowed === 'unread') return
+        // The invoice keeps what it cannot explain; only the bank row goes
+        // free (the DELETE route reaches this, the storno is refused first).
+        if (unrowed === 'unexplained') {
+          await release('invoice_id')
+          return
+        }
+        paymentAmount = unrowed
+      } else {
+        const counted = await countedOfRows(supabase, companyId, entry, customerInvoice.paid_amount, paymentRowIds, paymentAmount)
+        if (counted === 'unread') return
+        paymentAmount = counted
+      }
       const newPaidAmount = roundOre(customerInvoice.paid_amount - paymentAmount)
       const safePaidAmount = Math.max(0, newPaidAmount)
       // The supplier branch already resets remaining_amount; the customer branch
@@ -433,19 +489,36 @@ export async function syncInvoiceStatusFromPaymentEntry(
             ? 'overdue'
             : 'sent'
 
-      const { error: customerUpdateError } = await supabase
-        .from('invoices')
-        .update({
-          status: revertStatus,
-          ...(stillSettled ? {} : { paid_at: null }),
-          paid_amount: safePaidAmount,
-          remaining_amount: newRemaining,
-        })
-        .eq('id', entry.source_id)
-        .eq('company_id', companyId)
-        .in('status', ['paid', 'partially_paid'])
-      if (customerUpdateError) {
-        log.error('Failed to restore invoice for payment reversal: aborting status sync', customerUpdateError, {
+      // Credited in full since: nothing is left to pay whatever was paid on
+      // it, as in the supplier branch. Only the paid amount goes back, so the
+      // refund of the credit note (credit-note-refund-plan.ts) reads what the
+      // customer still has paid.
+      const credited = customerInvoice.status === 'credited'
+      const { data: restored, error: customerUpdateError } = credited
+        ? await supabase
+            .from('invoices')
+            .update({ paid_amount: safePaidAmount, paid_at: null })
+            .eq('id', entry.source_id)
+            .eq('company_id', companyId)
+            .eq('status', 'credited')
+            .select('id')
+        : await supabase
+            .from('invoices')
+            .update({
+              status: revertStatus,
+              ...(stillSettled ? {} : { paid_at: null }),
+              paid_amount: safePaidAmount,
+              remaining_amount: newRemaining,
+            })
+            .eq('id', entry.source_id)
+            .eq('company_id', companyId)
+            .in('status', ['paid', 'partially_paid'])
+      // Its credit was undone in between: what was read no longer holds, and
+      // the row delete and bank release below would leave it paid with
+      // nothing behind it.
+      const movedOn = credited && !customerUpdateError && restored?.length === 0
+      if (customerUpdateError || movedOn) {
+        log.error('Failed to restore invoice for payment reversal: aborting status sync', customerUpdateError ?? undefined, {
           companyId,
           journalEntryId: entryId,
           invoiceId: entry.source_id,
@@ -465,7 +538,7 @@ export async function syncInvoiceStatusFromPaymentEntry(
     // A removed payment on an invoice under collection must be dropped at the provider too.
     if (removedPaymentRowIds.length > 0) scheduleCollectionForwardDrain(companyId)
 
-    await releaseLinkedTransactions(supabase, companyId, entryId, releaseTransactionIds, 'invoice_id')
+    await release('invoice_id')
 
     // The credit is the customer's again, so it lowers what is open on the
     // original again (invoice-open-amount.ts). Nothing moves while payments
@@ -481,6 +554,205 @@ export async function syncInvoiceStatusFromPaymentEntry(
       }
     }
   }
+}
+
+/**
+ * Frees the bank rows a stopped match left naming the invoice: it claimed the
+ * row for its verifikat and wrote no payment row, and the storno has already
+ * taken the verifikat off the row (release_reversed_entry_transactions), so
+ * nothing but the invoice on it is left. Unbooked and naming an invoice, the
+ * row could be matched to nothing again. One statement, on a row still in
+ * that state: a booking made since is left alone. Best-effort, as the release.
+ */
+async function releaseRowsLeftNamingInvoice(
+  supabase: SupabaseClient,
+  companyId: string,
+  entry: Pick<JournalEntry, 'id' | 'source_type' | 'source_id'>,
+): Promise<void> {
+  const { error } = entry.source_type.startsWith('supplier_invoice')
+    ? await supabase
+        .from('transactions')
+        .update({ supplier_invoice_id: null })
+        .eq('company_id', companyId)
+        .eq('supplier_invoice_id', entry.source_id)
+        .is('journal_entry_id', null)
+        .is('is_business', null)
+    : await supabase
+        .from('transactions')
+        .update({ invoice_id: null })
+        .eq('company_id', companyId)
+        .eq('invoice_id', entry.source_id)
+        .is('journal_entry_id', null)
+        .is('is_business', null)
+  if (error) {
+    log.error('Failed to free the bank rows a reversed payment left on its invoice', error, {
+      companyId,
+      journalEntryId: entry.id,
+    })
+  }
+}
+
+/**
+ * What a reversed payment verifikat that no payment row names had put on its
+ * invoice: the part of paid_amount the invoice's payment rows do not account
+ * for. Nothing when the rows explain it all, as when the verifikat was posted
+ * but its answer was lost: the payments in the rows stand, so the invoice
+ * keeps them. The whole of it when the invoice has no rows: a payment that
+ * booked none cannot be told from one the invoice never counted. 'unread'
+ * changes nothing, as an unreadable invoice.
+ *
+ * 'unexplained' when the invoice came from another system: the paid amount
+ * the migration brought has no rows either, so what is unexplained may be
+ * that payment and not this verifikat's. Nothing is taken back then;
+ * assertPaymentStornoTakesBackItsOwn refuses the storno before it is posted.
+ */
+async function paidWithoutRow(
+  supabase: SupabaseClient,
+  companyId: string,
+  entry: Pick<JournalEntry, 'id' | 'source_type' | 'source_id'>,
+  paidAmount: number,
+): Promise<number | 'nothing_to_revert' | 'unread' | 'unexplained'> {
+  const supplier = entry.source_type.startsWith('supplier_invoice')
+  const { data, error } = supplier
+    ? await supabase
+        .from('supplier_invoice_payments')
+        .select('amount')
+        .eq('supplier_invoice_id', entry.source_id)
+        .eq('company_id', companyId)
+    : await supabase
+        .from('invoice_payments')
+        .select('amount')
+        .eq('invoice_id', entry.source_id)
+        .eq('company_id', companyId)
+  if (error) {
+    log.error('Failed to read the other payments for payment reversal: aborting status sync', error, {
+      companyId,
+      journalEntryId: entry.id,
+      invoiceId: entry.source_id,
+    })
+    return 'unread'
+  }
+  const rows = (data ?? []) as Array<{ amount: number }>
+  const unrowed = rows.length === 0
+    ? Number(paidAmount)
+    : roundOre(Number(paidAmount) - sumOre(rows.map((row) => Number(row.amount))))
+  // Toward the invoice's own sign: a supplier's credit is settled below zero.
+  const onOwnSide = Number(paidAmount) < 0 ? unrowed < 0 : unrowed > 0
+  if (onOwnSide) {
+    const migrated = await supabase
+      .from('migration_source_records')
+      .select('id')
+      .eq('company_id', companyId)
+      .eq('resource', supplier ? 'supplierInvoices' : 'salesInvoices')
+      .eq('target_id', entry.source_id)
+      .limit(1)
+    if (migrated.error) {
+      log.error('Failed to read where the invoice came from for payment reversal: aborting status sync', migrated.error, {
+        companyId,
+        journalEntryId: entry.id,
+        invoiceId: entry.source_id,
+      })
+      return 'unread'
+    }
+    if (((migrated.data ?? []) as unknown[]).length > 0) {
+      log.warn('Payment reversal cannot tell its own share from a migrated paid amount: invoice left as it is', {
+        companyId,
+        journalEntryId: entry.id,
+        invoiceId: entry.source_id,
+      })
+      return 'unexplained'
+    }
+  }
+  if (rows.length === 0) return paidAmount
+  return onOwnSide ? unrowed : 'nothing_to_revert'
+}
+
+/**
+ * Refuses, before anything is written, the storno of a payment verifikat that
+ * no payment row names when it cannot tell what that verifikat put on its
+ * invoice (paidWithoutRow answers 'unexplained'): the invoice came from
+ * another system with a paid amount no payment row records, and a storno
+ * that took it back would show the invoice as less paid than it is. Linked to
+ * the invoice as its payment first, the verifikat has a row, and its storno
+ * takes back exactly that row's amount.
+ *
+ * A verifikat a payment row names, a samlingsverifikat, a credit note's
+ * refund and any other source type pass, as does an invoice that is gone. Throws on a read error: a
+ * storno whose effect on the invoice cannot be read is not posted.
+ */
+export async function assertPaymentStornoTakesBackItsOwn(
+  supabase: SupabaseClient,
+  companyId: string,
+  entry: Pick<JournalEntry, 'id' | 'source_type' | 'source_id'>,
+): Promise<void> {
+  if (!isPaymentSourceType(entry.source_type) || !entry.source_id) return
+  const links = await loadPaymentEntryLinks(supabase, companyId, entry)
+  if (!links || links.paymentRows.length > 0) return
+  const supplier = entry.source_type.startsWith('supplier_invoice')
+  const { data, error } = supplier
+    ? await supabase
+        .from('supplier_invoices')
+        .select('paid_amount, number:supplier_invoice_number')
+        .eq('id', entry.source_id)
+        .eq('company_id', companyId)
+        .maybeSingle()
+    : await supabase
+        .from('invoices')
+        .select('paid_amount, total, number:invoice_number, credited_invoice_id')
+        .eq('id', entry.source_id)
+        .eq('company_id', companyId)
+        .maybeSingle()
+  if (error) throw new Error(`payment storno: invoice lookup failed: ${error.message}`)
+  if (!data) return
+  const invoice = data as { paid_amount: number | null; total?: number | null; number: string | null; credited_invoice_id?: string | null }
+  // A credit note's refund without a row undoes nothing on it (the sync above).
+  if (!supplier && isCreditNoteDocument(invoice)) return
+  const share = await paidWithoutRow(supabase, companyId, entry, Number(invoice.paid_amount ?? 0))
+  if (share === 'unread') throw new Error('payment storno: the payments of the invoice could not be read')
+  if (share === 'unexplained') {
+    throw new UnexplainedPaidStornoError(entry.source_id, invoice.number, supplier ? 'supplier' : 'customer')
+  }
+}
+
+/**
+ * How much of its payment rows' amount a reversed verifikat had put on the
+ * invoice. All of it, except for a payment that stopped between its
+ * row and paid_amount (unlinkedVerifikatRefusal names it, and this storno is
+ * the way out): then only what the other payments leave unexplained, so they
+ * keep their share. Only rows on a posted verifikat are other payments.
+ */
+async function countedOfRows(
+  supabase: SupabaseClient,
+  companyId: string,
+  entry: Pick<JournalEntry, 'id' | 'source_type' | 'source_id'>,
+  paidAmount: number | null,
+  ownRowIds: readonly string[],
+  ownAmount: number,
+): Promise<number | 'unread'> {
+  const { data, error } = entry.source_type.startsWith('supplier_invoice')
+    ? await supabase
+        .from('supplier_invoice_payments')
+        .select('id, amount, journal_entry:journal_entries!journal_entry_id(status)')
+        .eq('supplier_invoice_id', entry.source_id)
+        .eq('company_id', companyId)
+    : await supabase
+        .from('invoice_payments')
+        .select('id, amount, journal_entry:journal_entries!journal_entry_id(status)')
+        .eq('invoice_id', entry.source_id)
+        .eq('company_id', companyId)
+  if (error) {
+    log.error('Failed to read the other payments for payment reversal: aborting status sync', error, {
+      companyId,
+      journalEntryId: entry.id,
+      invoiceId: entry.source_id,
+    })
+    return 'unread'
+  }
+  const others = ((data ?? []) as unknown as Array<{ id: string; amount: number; journal_entry: { status: string } | null }>)
+    .filter((row) => !ownRowIds.includes(row.id) && row.journal_entry?.status === 'posted')
+  const left = roundOre(Number(paidAmount ?? 0) - sumOre(others.map((row) => Number(row.amount))))
+  // Between nothing and the rows' own amount, on its side of zero.
+  return ownAmount < 0 ? Math.max(ownAmount, Math.min(0, left)) : Math.min(ownAmount, Math.max(0, left))
 }
 
 /**

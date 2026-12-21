@@ -41,6 +41,8 @@ import { findFiscalPeriod } from '@/lib/bookkeeping/engine'
 import { generateTrialBalance } from '@/lib/reports/trial-balance'
 import { fetchEntryLines } from '@/lib/bookkeeping/entry-lines'
 import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
+import { accountBalanceThrough } from '@/lib/bookkeeping/account-balance'
+import { correctedOriginalOf, liveEntryOf } from '@/lib/core/bookkeeping/correction-chain'
 import { negatesOriginal } from '@/lib/core/bookkeeping/correction-shape'
 import { roundOre, sumOre } from '@/lib/money'
 import { chunk } from '@/lib/utils'
@@ -51,13 +53,14 @@ import type { OperationContext, OperationOutcome, OperationWarning } from '@/lib
 import { checkPartyRef, ensureRegisterParty, loadRegisterParties, loadRegisterPeople, matchRegisterPerson, PartyRefError, type PartyRef } from '../people'
 import { loadShareRegisterData } from '../share-register'
 import { HOLDING_KINDS, type RegisterParty } from '../types'
-import { splitDividend, type DistributionRow } from './dividend-math'
+import { paidByRoundedTransfers, splitDividend, type DistributionRow } from './dividend-math'
 import { checkFreeEquity, type FreeEquityCheck } from './free-equity'
 import { isForeignHolder, kupongskattMessageSv } from './foreign-holders'
-import { dividendDecisionLines, dividendPayoutLines, isAlreadyReversed, postCapitalEntry, reverseCapitalEntry } from './postings'
+import { dividendDecisionLines, dividendPayoutLines, isAlreadyReversed, reverseCapitalEntry, type CapitalLine } from './postings'
+import { entryStates, NOT_AN_EVENT_SOURCES, postStep, releaseUnpostedStep, unnamedVouchers, unpostedEntries, wroteRow, type EntryState, type Refusal } from './steps'
 import { completeCapitalDeadlines, ku31DeadlineKey, settleKu31Deadline, syncKu31Deadline, upsertCapitalDeadline } from './deadlines'
 import { ku31IncomeYear, ledgerPaymentDay } from './filing-year'
-import { booksStartBefore, kuSignalLines, ledgerDividendAmount, openingDebtDay, type KuLedgerRow, type OtherYearDividend } from '@/lib/tax/ku-signal'
+import { booksStartBefore, kuSignalLines, ledgerDividendAmount, ledgerDividendParts, openingDebtDay, type KuLedgerRow, type OtherYearDividend } from '@/lib/tax/ku-signal'
 import {
   DIVIDEND_LIABILITY_ACCOUNT,
   DIVIDEND_SOURCE_ACCOUNTS,
@@ -90,6 +93,7 @@ export interface DividendRow {
   paid_on: string | null
   note: string | null
   created_at: string
+  updated_at: string
 }
 
 export interface DistributionRecord {
@@ -116,7 +120,7 @@ export async function loadDividends(supabase: SupabaseClient, companyId: string)
   const rows = await fetchAllRows<Record<string, unknown>>(({ from, to }) =>
     supabase
       .from('dividends')
-      .select('id, company_id, decided_on, decided_by, decision_id, document_id, origin, share_class_ids, amount_per_share, total_amount, record_date, record_date_basis, payment_date, source_account, prudence_confirmed, equity_check, status, decision_entry_id, payout_entry_id, paid_on, note, created_at')
+      .select('id, company_id, decided_on, decided_by, decision_id, document_id, origin, share_class_ids, amount_per_share, total_amount, record_date, record_date_basis, payment_date, source_account, prudence_confirmed, equity_check, status, decision_entry_id, payout_entry_id, paid_on, note, created_at, updated_at')
       .eq('company_id', companyId)
       // Two decided the same day come in one order on every read: the payout matching walks this order.
       .order('decided_on', { ascending: false })
@@ -127,7 +131,7 @@ export async function loadDividends(supabase: SupabaseClient, companyId: string)
 }
 
 export async function loadDividend(supabase: SupabaseClient, companyId: string, id: string): Promise<DividendRow | null> {
-  const { data, error } = await supabase.from('dividends').select('id, company_id, decided_on, decided_by, decision_id, document_id, origin, share_class_ids, amount_per_share, total_amount, record_date, record_date_basis, payment_date, source_account, prudence_confirmed, equity_check, status, decision_entry_id, payout_entry_id, paid_on, note, created_at').eq('company_id', companyId).eq('id', id).maybeSingle()
+  const { data, error } = await supabase.from('dividends').select('id, company_id, decided_on, decided_by, decision_id, document_id, origin, share_class_ids, amount_per_share, total_amount, record_date, record_date_basis, payment_date, source_account, prudence_confirmed, equity_check, status, decision_entry_id, payout_entry_id, paid_on, note, created_at, updated_at').eq('company_id', companyId).eq('id', id).maybeSingle()
   if (error) throw new Error(`dividends read failed: ${error.message}`)
   return data ? normaliseDividend(data as Record<string, unknown>) : null
 }
@@ -347,9 +351,8 @@ function equitySummary(check: FreeEquityCheck) {
   }
 }
 
-async function replaceDistributions(ctx: OperationContext, dividendId: string, rows: readonly DistributionRecord[]): Promise<void> {
-  const { error: deleteError } = await ctx.supabase.from('dividend_distributions').delete().eq('company_id', ctx.companyId).eq('dividend_id', dividendId)
-  if (deleteError) throw new Error(`dividend_distributions delete failed: ${deleteError.message}`)
+/** The split of a dividend just recorded. Booking replaces it in the same transaction as it claims the dividend (claim_dividend_booking). */
+async function insertDistributions(ctx: OperationContext, dividendId: string, rows: readonly DistributionRecord[]): Promise<void> {
   // One insert per holder, as a literal row the schema guard can check (a company has few holders).
   for (const r of rows) {
     const { error } = await ctx.supabase.from('dividend_distributions').insert({
@@ -370,13 +373,145 @@ async function replaceDistributions(ctx: OperationContext, dividendId: string, r
  * False when another call got there first.
  */
 function claimed(result: { data: unknown; error: { message: string } | null }): boolean {
-  if (result.error) throw new Error(`dividends update failed: ${result.error.message}`)
-  return Array.isArray(result.data) && result.data.length > 0
+  return wroteRow('dividends', result)
 }
 
-/** A released claim (its posting failed, no verifikat id written) only logs when the release itself fails. */
-function released(ctx: OperationContext, dividendId: string, result: { error: { message: string } | null }): void {
-  if (result.error) ctx.log.error('[bolaget] dividend claim not released', new Error(result.error.message), { companyId: ctx.companyId, dividendId })
+// ── A step and its verifikat (steps.ts) ─────────────────────────────
+
+/** The step a booked (decision) or paid (payout) dividend claimed last. */
+type DividendStep = 'decision' | 'payout'
+
+/** Moves a claimed step back, when it names the draft given (null: none yet). */
+function takeStepBack(ctx: OperationContext, dividendId: string, step: DividendStep, draftId: string | null) {
+  const dividends = ctx.supabase.from('dividends')
+  const claim =
+    step === 'decision'
+      ? dividends.update({ status: 'decided', decision_entry_id: null }).eq('company_id', ctx.companyId).eq('id', dividendId).eq('status', 'booked')
+      : dividends.update({ status: 'booked', paid_on: null, payout_entry_id: null }).eq('company_id', ctx.companyId).eq('id', dividendId).eq('status', 'paid')
+  const column = step === 'decision' ? 'decision_entry_id' : 'payout_entry_id'
+  return draftId === null ? claim.is(column, null) : claim.eq(column, draftId)
+}
+
+/** Posts the verifikat of a step this call has claimed (steps.ts: postStep). */
+function postDividendStep(
+  ctx: OperationContext,
+  dividendId: string,
+  claim: { step: 'decision'; total: number; source: DividendSourceAccount } | { step: 'payout'; paidOn: string },
+  entry: { entryDate: string; description: string; lines: CapitalLine[] },
+): Promise<{ id: string } | null> {
+  const dividends = () => ctx.supabase.from('dividends')
+  return postStep(ctx, {
+    table: 'dividends',
+    id: dividendId,
+    entry: { ...entry, category: 'owner.transfer' },
+    name: (draftId) =>
+      claim.step === 'decision'
+        ? dividends()
+            .update({ decision_entry_id: draftId })
+            .eq('company_id', ctx.companyId)
+            .eq('id', dividendId)
+            .eq('status', 'booked')
+            .eq('total_amount', claim.total)
+            .eq('source_account', claim.source)
+            .is('decision_entry_id', null)
+            .select('id')
+        : dividends()
+            .update({ payout_entry_id: draftId })
+            .eq('company_id', ctx.companyId)
+            .eq('id', dividendId)
+            .eq('status', 'paid')
+            .eq('paid_on', claim.paidOn)
+            .is('payout_entry_id', null)
+            .select('id'),
+    takeBack: (draftId) => takeStepBack(ctx, dividendId, claim.step, draftId).select('id'),
+  })
+}
+
+type UnpostedDividend = Pick<DividendRow, 'id' | 'origin' | 'status' | 'decision_entry_id' | 'payout_entry_id'>
+
+/**
+ * The steps that are claimed but have no posted verifikat, by dividend: never
+ * one recorded from the ledger, whose verifikat are the ledger's own. A
+ * verifikat that cannot be read is taken to stand.
+ */
+export async function unpostedSteps(supabase: SupabaseClient, companyId: string, dividends: readonly UnpostedDividend[]): Promise<Map<string, { step: DividendStep; draftId: string | null }>> {
+  const steps = dividends.flatMap((d) => {
+    if (d.origin !== 'register' || (d.status !== 'booked' && d.status !== 'paid')) return []
+    const step: DividendStep = d.status === 'booked' ? 'decision' : 'payout'
+    return [{ id: d.id, step, draftId: step === 'decision' ? d.decision_entry_id : d.payout_entry_id }]
+  })
+  const unposted = await unpostedEntries(supabase, companyId, steps.map((s) => s.draftId))
+  return new Map(
+    steps
+      .filter((s) => s.draftId === null || unposted.has(s.draftId))
+      .map(({ id, step, draftId }) => [id, { step, draftId }]),
+  )
+}
+
+/**
+ * Posted verifikat that may be the decision of a dividend that names none: its
+ * text or, for one that was claimed, its amount on 2898, posted since the
+ * dividend was recorded and named by no dividend. Until the verifikat was named
+ * before it was posted, one could be left behind like that, also by a dividend
+ * set back to decided. The amount alone says nothing of one nobody has tried to
+ * book: it may be a decision booked by hand.
+ */
+function unnamedDecisions(ctx: OperationContext, dividend: DividendRow): Promise<string[]> {
+  const claimedBefore = dividend.status !== 'decided'
+  return unnamedVouchers(ctx, {
+    account: DIVIDEND_LIABILITY_ACCOUNT,
+    side: 'credit',
+    since: dividend.created_at,
+    isLike: (v) => v.description === decisionText(dividend) || (claimedBefore && roundOre(v.amount) === roundOre(dividend.total_amount)),
+    named: () => linkedEntryIds(ctx.supabase, ctx.companyId),
+  })
+}
+
+/** The refusal when the decision of a dividend seems to be in the ledger already, in verifikat it does not name. */
+const alreadyInLedger = (vouchers: string[]): Refusal => ({
+  ok: false,
+  code: 'DIVIDEND_VOUCHER_UNLINKED',
+  details: { vouchers },
+  messageSv: `Utdelningen verkar redan vara bokförd i ${vouchers.join(', ')}, men är inte kopplad dit. Den bokförs inte en gång till. Kontrollera om det är den här utdelningen. Återför i så fall det som bokförts under Verifikationer, så kan utdelningen bokföras igen eller avbrytas här.`,
+  messageEn: `The dividend seems to be booked already in ${vouchers.join(', ')}, but is not linked to it. It is not booked a second time. Check whether it is this dividend. If so, reverse it under Vouchers, and the dividend can be booked again or cancelled here.`,
+})
+
+const decisionText = (dividend: Pick<DividendRow, 'decided_on'>) => `Beslutad utdelning ${dividend.decided_on}`
+
+const HELD_CODES = { in_progress: 'DIVIDEND_STEP_IN_PROGRESS', period_locked: 'DIVIDEND_STEP_PERIOD_LOCKED', lost: 'DIVIDEND_STATUS_INVALID' } as const
+
+/**
+ * The dividend as it stands when a step that never got its verifikat is taken
+ * back, or a refusal: while the step may still be under way, when a verifikat
+ * that may be its own stands in the ledger, or when its draft lies in a year
+ * locked since, where it cannot be cancelled. A dry run answers the same and
+ * writes nothing.
+ */
+async function withoutUnpostedStep(ctx: OperationContext, dividend: DividendRow, dryRun: boolean): Promise<{ dividend: DividendRow } | { refusal: Refusal }> {
+  if (dividend.status === 'decided' && dividend.origin === 'register') {
+    const left = await unnamedDecisions(ctx, dividend)
+    return left.length > 0 ? { refusal: alreadyInLedger(left) } : { dividend }
+  }
+  const unposted = (await unpostedSteps(ctx.supabase, ctx.companyId, [dividend])).get(dividend.id)
+  if (!unposted) return { dividend }
+  const { step, draftId } = unposted
+  const why = await releaseUnpostedStep(
+    ctx,
+    {
+      table: 'dividends',
+      id: dividend.id,
+      draftId,
+      updatedAt: dividend.updated_at,
+      vouchers: async () => (step === 'decision' ? unnamedDecisions(ctx, dividend) : []),
+      takeBack: () => takeStepBack(ctx, dividend.id, step, draftId).eq('updated_at', dividend.updated_at).select('id'),
+    },
+    dryRun,
+  )
+  if (why?.held === 'vouchers') return { refusal: alreadyInLedger(why.vouchers) }
+  if (why) return { refusal: { ok: false, code: HELD_CODES[why.held] } }
+  return {
+    dividend: step === 'decision' ? { ...dividend, status: 'decided', decision_entry_id: null } : { ...dividend, status: 'booked', paid_on: null, payout_entry_id: null },
+  }
 }
 
 // ── Create ───────────────────────────────────────────────────────────
@@ -505,7 +640,7 @@ export async function createDividend(ctx: OperationContext, input: DividendInput
     .single()
   if (error) throw new Error(`dividends insert failed: ${error.message}`)
   const dividendId = (data as { id: string }).id
-  await replaceDistributions(ctx, dividendId, split.rows)
+  await insertDistributions(ctx, dividendId, split.rows)
 
   if (input.decided_by === 'extra_stamma') {
     await upsertCapitalDeadline(ctx, {
@@ -560,8 +695,12 @@ export interface DividendBooked {
 }
 
 export async function bookDividend(ctx: OperationContext, input: BookDividendInput, { dryRun }: { dryRun: boolean }): Promise<OperationOutcome<DividendBooked>> {
-  const dividend = await loadDividend(ctx.supabase, ctx.companyId, input.dividend_id)
-  if (!dividend) return { ok: false, code: 'DIVIDEND_NOT_FOUND' }
+  const loaded = await loadDividend(ctx.supabase, ctx.companyId, input.dividend_id)
+  if (!loaded) return { ok: false, code: 'DIVIDEND_NOT_FOUND' }
+  // A booking that stopped before its verifikat was posted starts over.
+  const standing = loaded.status === 'paid' ? { dividend: loaded } : await withoutUnpostedStep(ctx, loaded, dryRun)
+  if ('refusal' in standing) return standing.refusal
+  const { dividend } = standing
   if (dividend.status !== 'decided') return { ok: false, code: 'DIVIDEND_STATUS_INVALID', details: { status: dividend.status } }
 
   // A record from the ledger (recordLedgerDividend) saved by half: its verifikat are posted already, so booking it would post the decision twice.
@@ -625,53 +764,21 @@ export async function bookDividend(ctx: OperationContext, input: BookDividendInp
     }
   }
 
-  // The split as booked: refreshed from the register while the dividend is still decided.
-  await replaceDistributions(ctx, dividend.id, rows)
-  // Claim the step before posting, so two approvals racing each other cannot both post.
-  const booking = await ctx.supabase
-    .from('dividends')
-    .update({ status: 'booked', source_account: source, total_amount: total, prudence_confirmed: prudence, equity_check: equitySummary(check) })
-    .eq('company_id', ctx.companyId)
-    .eq('id', dividend.id)
-    .eq('status', 'decided')
-    .select('id')
-  if (!claimed(booking)) return { ok: false, code: 'DIVIDEND_STATUS_INVALID' }
-  let entry: { id: string }
-  try {
-    entry = await postCapitalEntry({
-      supabase: ctx.supabase,
-      companyId: ctx.companyId,
-      userId: ctx.userId,
-      entryDate: dividend.decided_on,
-      description: `Beslutad utdelning ${dividend.decided_on}`,
-      lines,
-      category: 'owner.transfer',
-      pendingOperationId: ctx.pendingOperationId ?? null,
-    })
-  } catch (error) {
-    // Nothing was posted: release the claim, then let the engine's refusal (a locked period, a closed year) reach the caller.
-    released(
-      ctx,
-      dividend.id,
-      await ctx.supabase
-        .from('dividends')
-        .update({ status: 'decided' })
-        .eq('company_id', ctx.companyId)
-        .eq('id', dividend.id)
-        .eq('status', 'booked')
-        .is('decision_entry_id', null),
-    )
-    throw error
-  }
-  const { error } = await ctx.supabase
-    .from('dividends')
-    .update({ decision_entry_id: entry.id })
-    .eq('company_id', ctx.companyId)
-    .eq('id', dividend.id)
-  if (error) {
-    ctx.log.error('[bolaget] dividend booked but not marked', new Error(error.message), { companyId: ctx.companyId, dividendId: dividend.id })
-    return { ok: false, code: 'DIVIDEND_UPDATE_FAILED', partialPostedIds: { decision_entry_id: entry.id } }
-  }
+  // Claim the step before posting, with the split as booked in the same transaction: of two
+  // approvals racing each other one posts, and the other leaves the dividend as it is.
+  const booking = await ctx.supabase.rpc('claim_dividend_booking', {
+    p_company_id: ctx.companyId,
+    p_dividend_id: dividend.id,
+    p_source_account: source,
+    p_total_amount: total,
+    p_prudence_confirmed: prudence,
+    p_equity_check: equitySummary(check),
+    p_distributions: rows.map((r) => ({ party_id: r.party_id, share_count: r.share_count, amount: r.amount, by_class: r.by_class })),
+  })
+  if (booking.error) throw new Error(`claim_dividend_booking failed: ${booking.error.message}`)
+  if (booking.data !== true) return { ok: false, code: 'DIVIDEND_STATUS_INVALID' }
+  const entry = await postDividendStep(ctx, dividend.id, { step: 'decision', total, source }, { entryDate: dividend.decided_on, description: decisionText(dividend), lines })
+  if (!entry) return { ok: false, code: 'DIVIDEND_STATUS_INVALID' }
   // A KU31 counts a dividend once it is booked: one filed before did not have it.
   await syncKu31Deadline(ctx, ku31IncomeYear(dividend.payment_date), Infinity)
   return {
@@ -693,7 +800,7 @@ export interface PayDividendInput {
   journal_entry_id?: string | null
   /**
    * Book a new payout although posted verifikat not linked to any dividend
-   * already pay it on 2898, one or several adding up to its amount
+   * already pay it on 2898, one or several adding up to its amount, rounded or not
    * (dividendPayoutCandidates).
    * Without it such a payout is refused: the bank feed booked it already.
    */
@@ -908,8 +1015,8 @@ export async function ledgerDividendPayouts(supabase: SupabaseClient, companyId:
   return { unlinked: open.filter((p) => !undone.has(p.journal_entry_id)), annulled: open.filter((p) => undone.has(p.journal_entry_id)), undone, entries }
 }
 
-/** The eget kapital accounts a dividend is taken from (DIVIDEND_SOURCE_ACCOUNTS). */
-const EQUITY_PAYOUT_ACCOUNTS: readonly string[] = DIVIDEND_SOURCE_ACCOUNTS
+/** The eget kapital accounts a dividend is taken from (DIVIDEND_SOURCE_ACCOUNTS); the daily KU31 reminder asks for payouts from them (companies_with_equity_payouts). */
+export const EQUITY_PAYOUT_ACCOUNTS: readonly string[] = DIVIDEND_SOURCE_ACCOUNTS
 
 interface EntryLine {
   journal_entry_id: string
@@ -920,16 +1027,9 @@ interface EntryLine {
 }
 
 /**
- * A storno, an opening balance (a loss carried forward debits 2091), a
- * year-end entry and one the system books (an asset, leasing or K3 transition
- * entry): none of them pays a holder or decides a dividend.
- */
-const NO_PAYOUT_SOURCES: readonly string[] = ['storno', 'opening_balance', 'year_end', 'system']
-
-/**
  * Every line of these posted verifikat of this company, and with `alsoReversed`
  * of the ones reversed here, but for those that pay no holder
- * (NO_PAYOUT_SOURCES). Read in slices of ID_READ_CHUNK verifikat: the entry
+ * (NOT_AN_EVENT_SOURCES). Read in slices of ID_READ_CHUNK verifikat: the entry
  * filter puts the ids in the request URL.
  */
 async function entryLinesOf(supabase: SupabaseClient, companyId: string, entryIds: readonly string[], { alsoReversed = false } = {}): Promise<EntryLine[]> {
@@ -942,7 +1042,7 @@ async function entryLinesOf(supabase: SupabaseClient, companyId: string, entryId
         lineColumns: 'journal_entry_id, account_number, debit_amount, credit_amount',
         filterEntries: (q) => {
           const own = q.eq('company_id', companyId)
-          return (alsoReversed ? own.in('status', ['posted', 'reversed']) : own.eq('status', 'posted')).not('source_type', 'in', `(${NO_PAYOUT_SOURCES.join(',')})`).in('id', ids)
+          return (alsoReversed ? own.in('status', ['posted', 'reversed']) : own.eq('status', 'posted')).not('source_type', 'in', `(${NOT_AN_EVENT_SOURCES.join(',')})`).in('id', ids)
         },
       })),
     )
@@ -1027,14 +1127,29 @@ async function ledgerPayoutEntry(supabase: SupabaseClient, companyId: string, en
  * amount is offered also when the matching gives it to another dividend: two
  * of the same amount cannot be told apart, and the person can. So is one
  * undone line for line when the undo fits another payout as well.
+ *
+ * When none of them pays it to the öre, those that do but for their rounding
+ * are offered (roundedPayoutsPaying), of the payouts the matching gives no
+ * other dividend, and as there those before the next decision first, booked
+ * or only in the register: later ones may be the next dividend's. That is a guess, for the person to settle
+ * here: KU31 and K10 never pass over a payout for it.
  */
 export async function dividendPayoutCandidates(supabase: SupabaseClient, companyId: string, dividend: Pick<DividendRow, 'id' | 'decided_on' | 'total_amount'>): Promise<LedgerPayout[]> {
   const today = todayIsoStockholm()
   const [{ unlinked, annulled, undone }, dividends] = await Promise.all([ledgerDividendPayouts(supabase, companyId, dividend.decided_on, today), loadDividends(supabase, companyId)])
-  const { paying } = await matchLedgerPayouts(supabase, companyId, dividend.decided_on, today, dividends)
-  const own = new Set(paying.filter((m) => m.dividend.id === dividend.id).flatMap((m) => m.payouts.map((p) => p.journal_entry_id)))
+  const { paying, left } = await matchLedgerPayouts(supabase, companyId, dividend.decided_on, today, dividends)
+  const own = paying.filter((m) => m.dividend.id === dividend.id).flatMap((m) => m.payouts)
+  const ownIds = new Set(own.map((p) => p.journal_entry_id))
   const whole = (p: LedgerPayout) => p.amount === roundOre(dividend.total_amount)
-  return [...unlinked.filter((p) => own.has(p.journal_entry_id) || whole(p)), ...annulled.filter((p) => whole(p) && undone.get(p.journal_entry_id)!.length > 0)].sort(inBookedOrder)
+  const toTheOre = [...unlinked.filter((p) => ownIds.has(p.journal_entry_id) || whole(p)), ...annulled.filter((p) => whole(p) && undone.get(p.journal_entry_id)!.length > 0)]
+  if (toTheOre.length > 0) return toTheOre.sort(inBookedOrder)
+  const standing = left.filter((p) => p.entry_date >= dividend.decided_on && p.account === DIVIDEND_LIABILITY_ACCOUNT).sort(inBookedOrder)
+  if (standing.length === 0) return []
+  const total = roundOre(dividend.total_amount)
+  const decisionDays = [...(await liabilityCreditDays(supabase, companyId, dividend.decided_on, today, undone)), ...dividends.filter((d) => d.status !== 'cancelled').map((d) => d.decided_on)]
+  const next = decisionDays.filter((day) => day > dividend.decided_on).sort()[0]
+  const beforeNext = next === undefined ? [] : roundedPayoutsPaying(standing.filter((p) => p.entry_date < next), total)
+  return beforeNext.length > 0 ? beforeNext : roundedPayoutsPaying(standing, total)
 }
 
 /**
@@ -1066,8 +1181,13 @@ async function remindersOfPaidDividend(
 }
 
 export async function payDividend(ctx: OperationContext, input: PayDividendInput, { dryRun }: { dryRun: boolean }): Promise<OperationOutcome<DividendPaid>> {
-  const dividend = await loadDividend(ctx.supabase, ctx.companyId, input.dividend_id)
-  if (!dividend) return { ok: false, code: 'DIVIDEND_NOT_FOUND' }
+  const loaded = await loadDividend(ctx.supabase, ctx.companyId, input.dividend_id)
+  if (!loaded) return { ok: false, code: 'DIVIDEND_NOT_FOUND' }
+  // The debt the payout settles is not in the books while the decision has no verifikat.
+  if (loaded.status === 'booked' && (await unpostedSteps(ctx.supabase, ctx.companyId, [loaded])).has(loaded.id)) return { ok: false, code: 'DIVIDEND_NOT_BOOKED' }
+  const standing = await withoutUnpostedStep(ctx, loaded, dryRun)
+  if ('refusal' in standing) return standing.refusal
+  const { dividend } = standing
   if (dividend.status !== 'booked') return { ok: false, code: 'DIVIDEND_STATUS_INVALID', details: { status: dividend.status } }
   const datesInvalid = (paidOn: string): OperationOutcome<DividendPaid> | null => {
     if (paidOn > todayIsoStockholm()) return { ok: false, code: 'BOLAGET_DATES_INVALID', messageSv: 'Utbetalningsdagen kan inte ligga i framtiden.' }
@@ -1116,11 +1236,15 @@ export async function payDividend(ctx: OperationContext, input: PayDividendInput
   if (input.book_new !== true) {
     const candidates = await dividendPayoutCandidates(ctx.supabase, ctx.companyId, dividend)
     if (candidates.length > 0) {
+      const vouchers = candidates.map((c) => `${c.voucher} (${c.entry_date})`).join(', ')
+      const one = candidates.length === 1
       return {
         ok: false,
         code: 'DIVIDEND_PAYOUT_ALREADY_BOOKED',
         details: { candidates: candidates.map((c) => ({ journal_entry_id: c.journal_entry_id, voucher: c.voucher, entry_date: c.entry_date, amount: c.amount })) },
-        messageSv: `Utbetalningen finns redan bokförd i ${candidates.map((c) => `${c.voucher} (${c.entry_date})`).join(', ')}. Koppla ${candidates.length === 1 ? 'det verifikatet' : 'ett av dem'} i stället för att bokföra en ny utbetalning.${candidates.length === 1 ? '' : ' Betalar de utdelningen tillsammans räcker det med ett.'}`,
+        messageSv: paidByRoundedTransfers(candidates, dividend.total_amount)
+          ? `Utbetalningen ser ut att redan vara bokförd, avrundad, i ${vouchers}. Kontrollera om ${one ? 'verifikatet' : 'de'} betalar den här utdelningen och koppla ${one ? 'det i så fall' : 'i så fall ett av dem'} i stället för att bokföra en ny utbetalning.${one ? '' : ' Så länge beloppen inte stämmer på öret kan de andra ändå spärra KU31 och K10. Ange inga mottagare för dem om de betalar den här utdelningen, annars räknas den två gånger.'}`
+          : `Utbetalningen finns redan bokförd i ${vouchers}. Koppla ${one ? 'det verifikatet' : 'ett av dem'} i stället för att bokföra en ny utbetalning.${one ? '' : ' Betalar de utdelningen tillsammans räcker det med ett.'}`,
       }
     }
   }
@@ -1151,41 +1275,8 @@ export async function payDividend(ctx: OperationContext, input: PayDividendInput
     .eq('status', 'booked')
     .select('id')
   if (!claimed(payout)) return { ok: false, code: 'DIVIDEND_STATUS_INVALID' }
-  let entry: { id: string }
-  try {
-    entry = await postCapitalEntry({
-      supabase: ctx.supabase,
-      companyId: ctx.companyId,
-      userId: ctx.userId,
-      entryDate: paidOn,
-      description: `Utbetald utdelning (beslut ${dividend.decided_on})`,
-      lines,
-      category: 'owner.transfer',
-      pendingOperationId: ctx.pendingOperationId ?? null,
-    })
-  } catch (error) {
-    released(
-      ctx,
-      dividend.id,
-      await ctx.supabase
-        .from('dividends')
-        .update({ status: 'booked', paid_on: null })
-        .eq('company_id', ctx.companyId)
-        .eq('id', dividend.id)
-        .eq('status', 'paid')
-        .is('payout_entry_id', null),
-    )
-    throw error
-  }
-  const { error } = await ctx.supabase
-    .from('dividends')
-    .update({ payout_entry_id: entry.id })
-    .eq('company_id', ctx.companyId)
-    .eq('id', dividend.id)
-  if (error) {
-    ctx.log.error('[bolaget] dividend payout booked but not marked', new Error(error.message), { companyId: ctx.companyId, dividendId: dividend.id })
-    return { ok: false, code: 'DIVIDEND_UPDATE_FAILED', partialPostedIds: { payout_entry_id: entry.id } }
-  }
+  const entry = await postDividendStep(ctx, dividend.id, { step: 'payout', paidOn }, { entryDate: paidOn, description: `Utbetald utdelning (beslut ${dividend.decided_on})`, lines })
+  if (!entry) return { ok: false, code: 'DIVIDEND_STATUS_INVALID' }
   await remindersOfPaidDividend(ctx, { payment_date: dividend.payment_date, since: Date.parse(dividend.created_at) }, paidOn)
   return { ok: true, data: { dividend_id: dividend.id, status: 'paid', payout_entry_id: entry.id, paid_on: paidOn, linked: false } }
 }
@@ -1203,25 +1294,6 @@ export interface DividendCancelled {
   decision_reversal_entry_id: string | null
   /** The storno of the payout verifikat; null when nothing was paid. */
   payout_reversal_entry_id: string | null
-}
-
-interface EntryState {
-  id: string
-  status: string
-  reversed_by_id: string | null
-  voucher_series: string | null
-  voucher_number: number | null
-  entry_date: string
-}
-
-async function entryStates(supabase: SupabaseClient, companyId: string, ids: string[]): Promise<Map<string, EntryState>> {
-  const { data, error } = await supabase
-    .from('journal_entries')
-    .select('id, status, reversed_by_id, voucher_series, voucher_number, entry_date')
-    .eq('company_id', companyId)
-    .in('id', ids)
-  if (error) throw new Error(`journal_entries read failed: ${error.message}`)
-  return new Map(((data ?? []) as EntryState[]).map((e) => [e.id, e]))
 }
 
 /** Posted rättelser of a reversed verifikat: what it was replaced with, if anything. */
@@ -1255,8 +1327,25 @@ async function postedCorrectionsOf(supabase: SupabaseClient, companyId: string, 
  * since the rättelse would keep the dividend in the books.
  */
 export async function cancelDividend(ctx: OperationContext, input: CancelDividendInput, { dryRun }: { dryRun: boolean }): Promise<OperationOutcome<DividendCancelled>> {
-  const dividend = await loadDividend(ctx.supabase, ctx.companyId, input.dividend_id)
-  if (!dividend) return { ok: false, code: 'DIVIDEND_NOT_FOUND' }
+  const loaded = await loadDividend(ctx.supabase, ctx.companyId, input.dividend_id)
+  if (!loaded) return { ok: false, code: 'DIVIDEND_NOT_FOUND' }
+  if (loaded.status === 'paid' && (await unpostedSteps(ctx.supabase, ctx.companyId, [loaded])).has(loaded.id)) {
+    // Cancelled now, a payout that is in the ledger would stand with no dividend to belong to.
+    const payouts = await dividendPayoutCandidates(ctx.supabase, ctx.companyId, loaded)
+    if (payouts.length > 0) {
+      const vouchers = payouts.map((p) => `${p.voucher} (${p.entry_date})`).join(', ')
+      return {
+        ok: false,
+        code: 'DIVIDEND_PAYOUT_ALREADY_BOOKED',
+        details: { candidates: payouts.map((p) => ({ journal_entry_id: p.journal_entry_id, voucher: p.voucher, entry_date: p.entry_date, amount: p.amount })) },
+        messageSv: `Utbetalningen ser ut att vara bokförd i ${vouchers}, men är inte kopplad dit. Markera utdelningen som utbetald igen och koppla verifikatet innan du avbryter den.`,
+        messageEn: `The payout seems to be booked in ${vouchers}, but is not linked to it. Mark the dividend paid again and link the voucher before you cancel it.`,
+      }
+    }
+  }
+  const standing = await withoutUnpostedStep(ctx, loaded, dryRun)
+  if ('refusal' in standing) return standing.refusal
+  const { dividend } = standing
   if (dividend.status === 'cancelled') return { ok: false, code: 'DIVIDEND_STATUS_INVALID', details: { status: dividend.status } }
   const year = ku31IncomeYear(dividend.payment_date)
   const cancelled: DividendCancelled = { dividend_id: dividend.id, status: 'cancelled', decision_reversal_entry_id: null, payout_reversal_entry_id: null }
@@ -1289,10 +1378,7 @@ export async function cancelDividend(ctx: OperationContext, input: CancelDividen
     return { ok: true, data: cancelled, ...(warnings.length > 0 ? { warnings } : {}) }
   }
 
-  // A claim whose verifikat is not written yet is a booking in progress.
-  if (!dividend.decision_entry_id || (dividend.status === 'paid' && !dividend.payout_entry_id)) {
-    return { ok: false, code: 'DIVIDEND_STATUS_INVALID', details: { status: dividend.status }, messageSv: 'Utdelningen bokförs just nu. Försök igen om en stund.' }
-  }
+  if (!dividend.decision_entry_id) return { ok: false, code: dividend.status === 'booked' ? 'DIVIDEND_NOT_BOOKED' : 'DIVIDEND_STATUS_INVALID' }
   const targets: Array<{ role: 'payout' | 'decision'; entryId: string }> = [
     ...(dividend.status === 'paid' && dividend.payout_entry_id ? [{ role: 'payout' as const, entryId: dividend.payout_entry_id }] : []),
     { role: 'decision', entryId: dividend.decision_entry_id },
@@ -1424,7 +1510,7 @@ async function liabilityCreditDays(supabase: SupabaseClient, companyId: string, 
       q
         .eq('company_id', companyId)
         .eq('status', 'posted')
-        .not('source_type', 'in', `(${NO_PAYOUT_SOURCES.join(',')})`)
+        .not('source_type', 'in', `(${NOT_AN_EVENT_SOURCES.join(',')})`)
         .gte('entry_date', from)
         .lte('entry_date', to),
     filterLines: (q) => q.eq('account_number', DIVIDEND_LIABILITY_ACCOUNT).gt('credit_amount', 0),
@@ -1462,6 +1548,37 @@ function payoutsPaying(candidates: readonly LedgerPayout[], amount: number): Set
     return null
   }
   return new Set((search(0, amount) ?? []).map((p) => p.journal_entry_id))
+}
+
+/**
+ * Of these payouts (in date order), the ones that pay `amount` but for their
+ * rounding: together less than a krona from it for each of them, as when every
+ * holder is sent whole kronor (100 000 kr to three is 99 999 kr sent) or the
+ * öre are dropped. The closest set, of one or several; past what is searched
+ * (MAX_PAYOUTS_SEARCHED), one of them or all together.
+ */
+function roundedPayoutsPaying(candidates: readonly LedgerPayout[], amount: number): LedgerPayout[] {
+  let closest: LedgerPayout[] = []
+  let apart = Infinity
+  const consider = (payouts: LedgerPayout[], rest: number) => {
+    const off = Math.abs(rest)
+    if (off < payouts.length && off < apart) [closest, apart] = [payouts, off]
+  }
+  if (candidates.length > MAX_PAYOUTS_SEARCHED) {
+    for (const p of candidates) consider([p], roundOre(amount - p.amount))
+    consider([...candidates], roundOre(amount - sumOre(candidates.map((p) => p.amount))))
+    return closest
+  }
+  const search = (from: number, rest: number, chosen: LedgerPayout[]) => {
+    for (let i = from; i < candidates.length; i++) {
+      const payouts = [...chosen, candidates[i]!]
+      const left = roundOre(rest - candidates[i]!.amount)
+      consider(payouts, left)
+      search(i + 1, left, payouts)
+    }
+  }
+  search(0, amount, [])
+  return closest
 }
 
 /** A dividend in the register as the matching of payouts reads it. */
@@ -1576,7 +1693,7 @@ interface OwedDividend {
  * a payout accounted for only the debet is left out: the same verifikat can
  * have decided the dividend it paid. Neither a payout undone line for line nor
  * what undoes it decides or pays anything, and stornos, opening balances and
- * the like are not read (NO_PAYOUT_SOURCES).
+ * the like are not read (NOT_AN_EVENT_SOURCES).
  */
 async function dividendsStillOwed(
   supabase: SupabaseClient,
@@ -1607,7 +1724,7 @@ async function dividendsStillOwed(
     ...paying.filter(({ dividend }) => booked(dividend)).flatMap((p) => p.payouts.map(({ journal_entry_id }) => journal_entry_id)),
   ])
   const movements = entries
-    .filter((entry) => !undone.has(entry.payout.journal_entry_id) && (beginsBooks(entry) || !NO_PAYOUT_SOURCES.includes(entry.source_type ?? '')))
+    .filter((entry) => !undone.has(entry.payout.journal_entry_id) && (beginsBooks(entry) || !NOT_AN_EVENT_SOURCES.includes(entry.source_type ?? '')))
     .map((entry) => {
       const { payout, credit } = entry
       const own = decided.get(payout.journal_entry_id)
@@ -1745,6 +1862,241 @@ export async function equityPayoutsAwaitingRecipients(supabase: SupabaseClient, 
   return unlinkedEquityPayouts(supabase, companyId, `${year}-01-01`, `${year}-12-31`)
 }
 
+/** Dividends of an inkomstår that only the ledger has, and what was unpaid of them when it ended. */
+export interface UnpaidDividends {
+  /** What was unpaid of them together. */
+  amount: number
+  /** The verifikat that decided them, in booked order. Several when the ledger does not say which of them the amount is of. */
+  decisions: Array<{ voucher: string; decided_on: string }>
+}
+
+/** The fritt eget kapital a dividend is decided from, whoever booked it. Not 2093: a shareholder's contribution repaid is no dividend. */
+export const DECIDED_FROM_ACCOUNTS: readonly string[] = ['2090', '2091', '2097', '2098', '2099']
+
+/**
+ * The dividends decided on 2898 in an inkomstår that no dividend in the
+ * register stands for, when they were unpaid as the year ended. KU31 and K10
+ * count the register's dividends and wait for the payouts of others, so one
+ * nobody had paid yet is in neither, though a dividend is income of the year
+ * it could be drawn (IL 42 kap. 12 §). Null when there is none, and until the
+ * year has ended: it can still be paid in it.
+ *
+ * A decision is a posted verifikat that moves fritt eget kapital to 2898, for
+ * as much as it moves: never a transfer that came back (D 1930) or another
+ * debt. The register's own are known by their verifikat, and account for their
+ * own amount of it, also when it was corrected to more. A rättelse stands for
+ * the verifikat it corrects; one behind a lock leaves the original posted
+ * (correctEntry), and then the original stands, with the amount it was
+ * corrected to.
+ *
+ * The rest are paid by the year's debits on 2898 that are not the register's
+ * own, and by what the register has for the year without one: recipients
+ * entered on a payout made after it or one that came back, and a dividend only
+ * decided. Recipients are the year's when the dividend was decided in it, or
+ * before it and could be drawn in it (payment_date): then they pay the debt the
+ * year began with when that covers them. Each other payment pays the
+ * decision its record names, else the year's when the
+ * person entered a decision day in it, else the one before it of exactly its
+ * amount, else any before it, the debt the year began with included, and only
+ * then one after it: a payout can be booked before its decision. Less than a
+ * krona for each payout is rounding, not a dividend.
+ */
+export async function dividendsUnpaidAtYearEnd(
+  supabase: SupabaseClient,
+  companyId: string,
+  year: number,
+  dividends: ReadonlyArray<MatchedDividend & Pick<DividendRow, 'payment_date' | 'decision_entry_id'>>,
+): Promise<UnpaidDividends | null> {
+  const from = `${year}-01-01`
+  const yearEnd = `${year}-12-31`
+  const today = todayIsoStockholm()
+  if (today <= yearEnd) return null
+  const { entries, undone } = await ledgerDividendPayouts(supabase, companyId, from, yearEnd)
+  const standing = entries.filter((e) => !undone.has(e.payout.journal_entry_id) && !NOT_AN_EVENT_SOURCES.includes(e.source_type ?? ''))
+  const register = dividends.filter((d) => d.status !== 'cancelled')
+  const own = new Map(register.filter((d) => d.origin !== 'ledger' && d.decision_entry_id).map((d) => [d.decision_entry_id!, Number(d.total_amount)]))
+  // Nearly every company: no dividend was decided in the year, and nothing more is read.
+  if (!standing.some((e) => e.credit > 0)) return null
+
+  const { originals, ofStanding } = await correctedIn(supabase, companyId, standing)
+  const original = (e: LiabilityEntry) => originals.get(e.payout.journal_entry_id) ?? e.payout.journal_entry_id
+  const booked = standing.filter((e) => !ofStanding.has(e.payout.journal_entry_id))
+  // The register's own too: one behind a lock can have been corrected to more than the register has.
+  const credits = booked.filter((e) => e.credit > 0)
+  const decided = await decidedAmounts(supabase, companyId, credits.map((e) => e.payout.journal_entry_id))
+  const decisions = credits
+    .map((e) => ({
+      ids: [e.payout.journal_entry_id, original(e)],
+      voucher: e.payout.voucher,
+      decided_on: e.payout.entry_date,
+      left: roundOre((decided.get(e.payout.journal_entry_id) ?? 0) - (own.get(original(e)) ?? 0)),
+      mayBeUnpaid: false,
+    }))
+    .filter((d) => d.left > 0)
+  if (decisions.length === 0) return null
+  const owedOn = async (day: string) => {
+    const balance = await accountBalanceThrough(supabase, companyId, DIVIDEND_LIABILITY_ACCOUNT, day)
+    if (balance === null) throw new Error('2898 balance read failed')
+    return roundOre(-balance)
+  }
+  // Nothing on 2898 was unpaid, however it was settled, but for what a rättelse after the year raised a decision by.
+  const correctedHere = new Set([...ofStanding].map((id) => originals.get(id)))
+  const raisedSince = sumOre(credits.filter((e) => !correctedHere.has(e.payout.journal_entry_id)).map((e) => Math.max(0, roundOre((decided.get(e.payout.journal_entry_id) ?? 0) - e.credit))))
+  const most = (await owedOn(yearEnd)) > 0 ? Infinity : raisedSince
+  if (most <= 0) return null
+
+  /** Recipients entered from the ledger for a dividend that could be drawn in the year, decided in it or before. */
+  const drawnInYear = (d: (typeof dividends)[number]) => d.origin === 'ledger' && ku31IncomeYear(d.payment_date) === year
+  const ofYear = (d: (typeof dividends)[number]) =>
+    (d.decided_on >= from && d.decided_on <= yearEnd) || drawnInYear(d) || decisions.some(({ ids }) => d.decision_entry_id !== null && ids.includes(d.decision_entry_id))
+  // The register has a dividend whose decision was reversed here: the same amount booked again by hand is that one.
+  for (const d of register) {
+    if (d.origin === 'ledger' || d.status === 'decided' || !ofYear(d) || booked.some((e) => original(e) === d.decision_entry_id)) continue
+    const again = decisions.find((decision) => decision.left === roundOre(d.total_amount))
+    if (again) again.left = 0
+  }
+
+  const { paying } = await matchLedgerPayouts(supabase, companyId, from, today, dividends, yearEnd)
+  const ownPaying = paying.filter(({ dividend }) => dividend.origin !== 'ledger')
+  const ofRegister = new Set([...register.filter((d) => d.origin !== 'ledger').map((d) => d.payout_entry_id), ...ownPaying.flatMap(({ payouts }) => payouts.map((p) => p.journal_entry_id))])
+
+  // What the year began with on 2898 beside the register's own, or what was paid ahead of a decision then.
+  const before = await owedOn(addDaysIso(from, -1))
+  const [first] = entries
+  const began = before === 0 && first?.source_type === 'opening_balance' ? addedDebt(first) : before
+  const ownBefore = register.filter((d) => d.origin !== 'ledger' && d.status !== 'decided' && d.decided_on < from)
+  const paidOn = await entryStates(supabase, companyId, ownBefore.flatMap((d) => d.payout_entry_id ?? []))
+  const ownOwed = sumOre(
+    ownBefore.map((d) => {
+      if (d.payout_entry_id && (paidOn.get(d.payout_entry_id)?.entry_date ?? '') < from) return 0
+      const paidBefore = ownPaying.filter((m) => m.dividend === d).flatMap((m) => m.payouts.filter((p) => p.entry_date < from))
+      return roundOre(Number(d.total_amount) - sumOre(paidBefore.map((p) => p.amount)))
+    }),
+  )
+  const BEGAN = 'began'
+  const debts = [{ ids: [BEGAN], voucher: '', decided_on: '', left: Math.max(0, roundOre(began - ownOwed)), mayBeUnpaid: false }, ...decisions]
+
+  const debits = booked.filter((e) => e.payout.amount > 0)
+  const inYear = new Set(debits.map(original))
+  const records = register.filter((d) => d.origin === 'ledger' && d.payout_entry_id !== null)
+  const elsewhere = records.filter((d) => ofYear(d) && !inYear.has(d.payout_entry_id!))
+  // One paid straight from eget kapital is another dividend, with no debt on 2898, unless it is of that very decision.
+  const fromEquity = new Set(equityPayoutsIn(elsewhere.length > 0 ? await entryLinesOf(supabase, companyId, elsewhere.map((d) => d.payout_entry_id!), { alsoReversed: true }) : []).map((p) => p.journal_entry_id))
+  const decisionOf = (d: (typeof dividends)[number]): string | null => {
+    if (!fromEquity.has(d.payout_entry_id!)) return d.decision_entry_id
+    return decisions.find(({ ids, decided_on, left }) => ids.includes(d.decision_entry_id ?? '') || (decided_on === d.decided_on && left === roundOre(d.total_amount)))?.ids[0] ?? null
+  }
+  // A decision day the same as the payout's is what the form fills in: it says something only when a decision has that day.
+  const entered = (d: (typeof dividends)[number], paidOn: string) => (d.decided_on !== paidOn || decisions.some((x) => x.decided_on === d.decided_on) ? d.decided_on : null)
+  const payments: Array<{ day: string; amount: number; of: string | null; entered: string | null }> = [
+    ...(began < 0 ? [{ day: from, amount: -began, of: null, entered: null }] : []),
+    ...debits
+      .filter((e) => !ofRegister.has(original(e)) && !ofRegister.has(e.payout.journal_entry_id))
+      .map((e) => {
+        const record = records.find((d) => d.payout_entry_id === original(e))
+        return { day: e.payout.entry_date, amount: e.payout.amount, of: record && !ofYear(record) ? BEGAN : (record?.decision_entry_id ?? null), entered: record ? entered(record, e.payout.entry_date) : null }
+      }),
+    ...elsewhere.map((d) => ({ day: yearEnd, amount: Number(d.total_amount), of: decisionOf(d), entered: d.decided_on })).filter((p, i) => p.of !== null || !fromEquity.has(elsewhere[i]!.payout_entry_id!)),
+    ...register.filter((d) => d.origin !== 'ledger' && d.status === 'decided' && ofYear(d)).map((d) => ({ day: yearEnd, amount: Number(d.total_amount), of: null, entered: d.decided_on })),
+  ].sort((a, b) => Number(a.of === null) - Number(b.of === null) || a.day.localeCompare(b.day))
+  for (const payment of payments) {
+    let amount = payment.amount
+    const pay = (paid: typeof debts) => {
+      if (amount <= 0) return
+      const exact = paid.filter((d) => d.left === amount)
+      for (const d of exact.length === 1 ? exact : paid) {
+        const now = Math.min(d.left, amount)
+        d.left = roundOre(d.left - now)
+        amount = roundOre(amount - now)
+        if (paid.length > 1 && exact.length !== 1) d.mayBeUnpaid = true
+      }
+    }
+    const its = debts.filter((d) => payment.of !== null && d.ids.includes(payment.of))
+    if (its.length > 0) {
+      pay(its)
+      continue
+    }
+    // Decided before the year: the debt it began with first. When that does not cover it, one of the year booked no later than its payout.
+    const earlier = payment.entered !== null && payment.entered < from
+    if (earlier) {
+      if (debts[0]!.left >= amount) pay(debts.slice(0, 1))
+    } else if (payment.entered !== null) {
+      pay(decisions.filter((d) => d.left > 0 && d.decided_on === payment.entered))
+      pay(decisions.filter((d) => d.left > 0))
+    }
+    pay(debts.filter((d) => d.left > 0 && d.decided_on <= payment.day))
+    if (!earlier) pay(debts.filter((d) => d.left > 0 && d.decided_on > payment.day))
+  }
+  const amount = Math.min(most, sumOre(decisions.map((d) => d.left)))
+  if (amount < Math.max(1, payments.length)) return null
+  return { amount, decisions: decisions.filter((d) => d.left > 0 || d.mayBeUnpaid).map(({ voucher, decided_on }) => ({ voucher, decided_on })) }
+}
+
+/**
+ * Of these verifikat, the original each rättelse corrects, and the rättelser
+ * whose original still stands: one behind a lock is never written to, and it
+ * is the one that counts (correctEntry).
+ */
+async function correctedIn(supabase: SupabaseClient, companyId: string, entries: readonly LiabilityEntry[]): Promise<{ originals: Map<string, string>; ofStanding: Set<string> }> {
+  const originals = new Map<string, string>()
+  const ofStanding = new Set<string>()
+  for (const { payout, source_type } of entries) {
+    if (source_type !== 'correction') continue
+    const { data, error } = await supabase.from('journal_entries').select('correction_of_id').eq('company_id', companyId).eq('id', payout.journal_entry_id).maybeSingle()
+    if (error) throw new Error(`journal_entries read failed: ${error.message}`)
+    const original = await correctedOriginalOf(supabase, companyId, { id: payout.journal_entry_id, correction_of_id: (data as { correction_of_id: string | null } | null)?.correction_of_id })
+    if (!original) continue
+    originals.set(payout.journal_entry_id, original.id)
+    if ((await entryStates(supabase, companyId, [original.id])).get(original.id)?.status === 'posted') ofStanding.add(payout.journal_entry_id)
+  }
+  return { originals, ofStanding }
+}
+
+/**
+ * What each of these posted verifikat moves from fritt eget kapital to 2898.
+ * For one a storno takes back all the same (behind a lock the original stays
+ * posted), what its rättelse moves, followed to the one that is posted now: 0
+ * when it was only reversed.
+ */
+async function decidedAmounts(supabase: SupabaseClient, companyId: string, entryIds: readonly string[]): Promise<Map<string, number>> {
+  const moved = async (ids: readonly string[]) => {
+    const fromEquity = new Map<string, number>()
+    const credited = new Map<string, number>()
+    const add = (to: Map<string, number>, id: string, amount: number) => to.set(id, roundOre((to.get(id) ?? 0) + amount))
+    for (const line of ids.length > 0 ? await entryLinesOf(supabase, companyId, ids) : []) {
+      if (DECIDED_FROM_ACCOUNTS.includes(line.account_number)) add(fromEquity, line.journal_entry_id, Number(line.debit_amount) - Number(line.credit_amount))
+      if (line.account_number === DIVIDEND_LIABILITY_ACCOUNT) add(credited, line.journal_entry_id, Number(line.credit_amount))
+    }
+    return new Map([...fromEquity].map(([id, amount]) => [id, Math.max(0, Math.min(amount, credited.get(id) ?? 0))]))
+  }
+  const amounts = await moved(entryIds)
+  if (amounts.size === 0) return amounts
+  const { data, error } = await supabase.from('journal_entries').select('reverses_id').eq('company_id', companyId).eq('status', 'posted').in('reverses_id', [...amounts.keys()])
+  if (error) throw new Error(`journal_entries read failed: ${error.message}`)
+  for (const { reverses_id } of (data ?? []) as Array<{ reverses_id: string }>) {
+    const { data: corrections, error: failed } = await supabase.from('journal_entries').select('id').eq('company_id', companyId).eq('correction_of_id', reverses_id).in('status', ['posted', 'reversed'])
+    if (failed) throw new Error(`journal_entries read failed: ${failed.message}`)
+    const live: string[] = []
+    for (const { id } of (corrections ?? []) as Array<{ id: string }>) {
+      const now = await liveEntryOf(supabase, companyId, id)
+      if ('id' in now) live.push(now.id)
+    }
+    amounts.set(reverses_id, sumOre([...(await moved(live)).values()]))
+  }
+  return amounts
+}
+
+/** The verifikat of such dividends, as the KU31 page and the sentence below name them: "A12 (2026-06-01), A31 (2026-12-10)". */
+export function unpaidDecisions({ decisions }: UnpaidDividends): string {
+  return decisions.map((d) => `${d.voucher} (${d.decided_on})`).join(', ')
+}
+
+/** What KU31 and K10 say about them. `lacks` is what they are missing from. The ledger has the debt, not the day it could be drawn. */
+export function unpaidDividendsSv(year: number, unpaid: UnpaidDividends, lacks: string): string {
+  const one = unpaid.decisions.length === 1
+  return `${krSv(unpaid.amount)} av ${one ? 'utdelningen' : 'utdelningarna'} som bokfördes som ${one ? 'beslutad' : 'beslutade'} i verifikat ${unpaidDecisions(unpaid)} var inte utbetalt när ${year} tog slut. Det hör inte till någon utdelning som registret har för ${year}, så det är inte med i ${lacks}. Kunde pengarna tas ut redan ${year} är de inkomst det året, även om de betalas ut senare. Ange då vem som fick dem under Bolaget, Kapital, på utbetalningen, med dagen utdelningen beslutades och en betalningsdag ${year}. Är de redan inlagda med senare dagar, avbryt den utdelningen först. Är de inte utbetalda än, räkna med dem för hand i det som lämnas till Skatteverket.`
+}
+
 /**
  * What KU31 and K10 say about dividends still only decided (unbookedIn): which
  * they are, and the way on. One recorded from the ledger and saved by half is
@@ -1806,15 +2158,21 @@ export function dividendsOfOtherYears(
  * It says what nobody has accounted for, not what is missing on the KU31
  * page: payoutsAwaitingRecipients also gives a dividend the payouts that add
  * up to it, and a late one nobody has linked keeps the reminder until it is.
+ *
+ * With `since` (ms, when somebody closed the year's reminder) it says whether
+ * the year got a dividend after that: one the register got then, a decision
+ * that grew what the year had decided, a payout beyond what it had decided or
+ * paid, or a payout straight from eget kapital, each booked after `since`.
+ * The payout of a decision booked before is none: the reminder knew it.
  */
-export async function ku31YearHasDividend(supabase: SupabaseClient, companyId: string, year: number): Promise<boolean> {
+export async function ku31YearHasDividend(supabase: SupabaseClient, companyId: string, year: number, since = 0): Promise<boolean> {
   const dividends = await loadDividends(supabase, companyId)
-  if (dividends.some((d) => d.status !== 'cancelled' && ku31IncomeYear(d.payment_date) === year)) return true
+  if (dividends.some((d) => d.status !== 'cancelled' && ku31IncomeYear(d.payment_date) === year && !(Date.parse(d.created_at) <= since))) return true
   const from = `${year}-01-01`
-  const rows = await fetchEntryLines<KuLedgerRow>({
+  const rows = await fetchEntryLines<KuLedgerRow & { created_at: string; journal_entries: { committed_at: string | null; created_at: string } }>({
     supabase,
-    entryColumns: 'id, entry_date, source_type',
-    lineColumns: 'journal_entry_id, account_number, debit_amount, credit_amount',
+    entryColumns: 'id, entry_date, source_type, committed_at, created_at',
+    lineColumns: 'journal_entry_id, account_number, debit_amount, credit_amount, created_at',
     filterEntries: (q) => q.eq('company_id', companyId).eq('status', 'posted').neq('source_type', 'storno').gte('entry_date', from).lte('entry_date', `${year}-12-31`),
     filterLines: (q) => q.or(`account_number.eq.${DIVIDEND_LIABILITY_ACCOUNT},and(account_number.gte.2000,account_number.lte.2099)`),
   })
@@ -1822,13 +2180,35 @@ export async function ku31YearHasDividend(supabase: SupabaseClient, companyId: s
 
   let debtDay = openingDebtDay(rows, from)
   if (debtDay && (await booksStartBefore(supabase, companyId, from))) debtDay = null
-  if (ledgerDividendAmount(kuSignalLines(rows, debtDay), otherYears) > 0) return true
+  // Booked after `since`: posted then (written then when the time it was posted is not kept), or added then by an inline rättelse of an older verifikat.
+  const bookedAfter = (r: (typeof rows)[number]) => !(Date.parse(r.journal_entries.committed_at ?? r.journal_entries.created_at) <= since) || Date.parse(r.created_at) > since
+  if (since === 0) {
+    if (ledgerDividendAmount(kuSignalLines(rows, debtDay), otherYears) > 0) return true
+  } else {
+    const now = ledgerDividendParts(kuSignalLines(rows, debtDay), otherYears)
+    const then = ledgerDividendParts(kuSignalLines(rows.filter((r) => !bookedAfter(r)), debtDay), otherYears)
+    // Decisions compared alone: a payout of another year's dividend booked since takes the debt the books began with down in `now` only.
+    // The debt the books began with pays a payout only as far as `now` has it left: a payout of another year's dividend booked since took the rest.
+    if (now.decided > then.decided || now.paid > Math.max(then.paid, sumOre([then.decided, Math.min(then.carriedIn, now.carriedIn)]))) return true
+  }
 
-  const payable = rows.filter((r) => !NO_PAYOUT_SOURCES.includes(r.journal_entries.source_type ?? ''))
-  const fromEquity = new Set(payable.filter((r) => EQUITY_PAYOUT_ACCOUNTS.includes(r.account_number) && Number(r.debit_amount) > 0).map((r) => r.journal_entry_id))
+  const payable = rows.filter((r) => !NOT_AN_EVENT_SOURCES.includes(r.journal_entries.source_type ?? ''))
+  const fromEquity = new Set(payable.filter((r) => EQUITY_PAYOUT_ACCOUNTS.includes(r.account_number) && Number(r.debit_amount) > 0 && bookedAfter(r)).map((r) => r.journal_entry_id))
   return [...fromEquity].some((entryId) => {
-    const taken = sumOre(payable.filter((r) => r.journal_entry_id === entryId).map((r) => Number(r.debit_amount) - Number(r.credit_amount)))
-    const accountedFor = sumOre(otherYears.filter((d) => d.payout_entry_id === entryId || d.decision_entry_id === entryId).map((d) => d.total_amount))
+    const lines = payable.filter((r) => r.journal_entry_id === entryId)
+    const taken = sumOre(lines.map((r) => Number(r.debit_amount) - Number(r.credit_amount)))
+    // A decision it books moves eget kapital to 2898, which `taken` nets already: it accounts only for what it does not credit there.
+    let credited = sumOre(lines.filter((r) => r.account_number === DIVIDEND_LIABILITY_ACCOUNT).map((r) => Number(r.credit_amount)))
+    const accountedFor = sumOre(
+      otherYears
+        .filter((d) => d.payout_entry_id === entryId || d.decision_entry_id === entryId)
+        .map((d) => {
+          if (d.payout_entry_id === entryId) return d.total_amount
+          const onDebt = Math.min(credited, d.total_amount)
+          credited = roundOre(credited - onDebt)
+          return roundOre(d.total_amount - onDebt)
+        }),
+    )
     return taken > accountedFor
   })
 }
@@ -1889,8 +2269,9 @@ export interface LedgerDividendInput {
   /**
    * Whether the KU31 of the payment day's year is filed with every dividend of
    * that year, this one included, as when it was filed before the books moved
-   * here: true keeps the year's reminder as done, false has it open. Absent
-   * when nobody was asked.
+   * here: true keeps the year's reminder as done, but leaves an open one open
+   * beside another dividend of the year in the register; false has it open.
+   * Absent when nobody was asked.
    */
   ku31_already_filed?: boolean | null
 }
@@ -2088,7 +2469,7 @@ export async function recordLedgerDividend(
   if (error) throw new Error(`dividends insert failed: ${error.message}`)
   const dividendId = (data as { id: string }).id
   const rows = input.recipients.map((r, i) => ({ party_id: partyIds[i]!, share_count: r.share_count ?? 0, amount: roundOre(r.amount), by_class: [] }))
-  await replaceDistributions(ctx, dividendId, rows)
+  await insertDistributions(ctx, dividendId, rows)
   const { error: paidError } = await ctx.supabase
     .from('dividends')
     .update({ status: 'paid', paid_on: input.paid_on })

@@ -73,6 +73,7 @@ const CapitalEventsOut = z.object({
       decided_by: z.enum(DIVIDEND_DECIDED_BY),
       origin: z.enum(['register', 'ledger']),
       status: z.enum(['decided', 'booked', 'paid', 'cancelled']),
+      unposted_step: z.enum(['decision', 'payout']).nullable().describe('Set while status is ahead of the ledger: the booking (decision) or the payout was started but no verifikat is posted. Do the step again after 15 minutes, or cancel the dividend.'),
       amount_per_share: z.number().nullable(),
       total_amount: z.number(),
       record_date: z.string().describe('The day whose aktiebok decides who receives the dividend.'),
@@ -190,8 +191,8 @@ const Ku31StatusOut = z.object({
   last_generated_at: z.string().nullable(),
   blockers: z.array(z.object({ code: z.string(), message_sv: z.string(), party_id: z.string().optional() })),
   warnings: z
-    .array(z.object({ code: z.string(), message_sv: z.string() }))
-    .describe('What the file leaves out without blocking it. KU31_EQUITY_PAYOUT: payouts straight from eget kapital without recipients (equity_payouts). KU31_REPAYMENT_NOT_INCLUDED: a minskning av aktiekapitalet för återbetalning registered in the year, which Skatteverket wants on KU31 (without indragning) or KU32 (inlösen); Accounted does not report it yet.'),
+    .array(z.object({ code: z.string(), message_sv: z.string(), vouchers: z.string().optional().describe('KU31_UNPAID_DIVIDEND: the verifikat it is about.'), amount: z.number().optional().describe('KU31_UNPAID_DIVIDEND: what was unpaid of them when the year ended.') }))
+    .describe('What the file leaves out without blocking it. KU31_EQUITY_PAYOUT: payouts straight from eget kapital without recipients (equity_payouts). KU31_UNPAID_DIVIDEND, once the year has ended: dividends decided on 2898 in it that belong to none the register has for the year, unpaid when it ended. KU31_REPAYMENT_NOT_INCLUDED: a minskning av aktiekapitalet för återbetalning registered in the year, which Skatteverket wants on KU31 (without indragning) or KU32 (inlösen); Accounted does not report it yet.'),
   ready: z.boolean(),
 })
 
@@ -244,6 +245,7 @@ export const ku31StatusGet = defineOperation({
       'KU31_UNBOOKED_DIVIDEND: a dividend with a betalningsdag in the year is only decided; book or cancel it first. One recorded from the ledger and saved by half is refused by the booking: cancel it and record the recipients again.',
       'KU31_LEDGER_PAYOUT: a payout on 2898 in the year (ledger_payouts) has no recipients; gnubok_record_ledger_dividend stages who received it, starting from the aktiebok\'s split (or Bolaget, Kapital in Accounted). Not when it pays a dividend decided in the register (gnubok_create_dividend), such as one transfer in December with the rest in January: that dividend is in KU31 already and would be in it twice.',
       'KU31_EQUITY_PAYOUT (a warning): a verifikat debits 2091 or 2098 against an asset (equity_payouts) and no dividend names it. Ask whether it was a dividend not already in the register; if so, record who received it with gnubok_record_ledger_dividend, or the file leaves it out.',
+      'KU31_UNPAID_DIVIDEND (a warning): a verifikat moved fritt eget kapital to 2898 in the year, it belongs to no dividend the register has for the year, and all or part of it was unpaid when the year ended. Ask when it could be drawn: that is the year it is income, paid or not (IL 42 kap. 12 §), usually the day of the bolagsstämma. In this year and paid since: record who received it on its payout with gnubok_record_ledger_dividend, decided_on being the day it was decided and paid_on the day it could be drawn, in this year; already recorded with days in a later year, cancel that record and record it again. In this year and still unpaid: the file leaves it out, so the company reports it by hand.',
     ],
     example: { response: { data: { income_year: 2026, deadline: '2027-02-01', ready: false, blockers: [{ code: 'KU31_FAMANS_UNANSWERED', message_sv: 'Svara på om bolaget är ett fåmansföretag...' }] }, meta: META } },
   },
@@ -349,6 +351,9 @@ export const dividendsBook = defineOperation({
     pitfalls: [
       'DIVIDEND_EXCEEDS_FREE_EQUITY: lower the dividend; the stämma must decide again.',
       'DIVIDEND_STATUS_INVALID with origin ledger: the dividend is in the ledger already and its record was saved by half; cancel it and record who received it again.',
+      'DIVIDEND_STEP_PERIOD_LOCKED: an earlier call stopped halfway and the fiscal year was locked since; the user unlocks it first.',
+      'DIVIDEND_STEP_IN_PROGRESS: an earlier call claimed this step and posted nothing yet; wait 15 minutes and call again with a new Idempotency-Key, which books it once.',
+      'DIVIDEND_VOUCHER_UNLINKED: a posted verifikat no dividend names seems to be this decision; reverse it first, or leave the dividend as it is.',
       'CAPITAL_EQUITY_UNCHECKED: no balance sheet before the decision is in the books; enter the earlier year or its opening balances first.',
       'DIVIDEND_FOREIGN_HOLDER: a recipient is resident abroad (a foreign address or a foreign id in the aktiebok); kupongskatt is not handled, so the dividend is not booked in Accounted.',
       'A locked or closed period refuses the posting; the decision day decides the period.',
@@ -363,7 +368,7 @@ export const dividendsBook = defineOperation({
     source_account: z.enum(DIVIDEND_SOURCE_ACCOUNTS),
     total_amount: z.number(),
   }),
-  errorCodes: [...GATE_CODES, 'DIVIDEND_NOT_FOUND', 'DIVIDEND_STATUS_INVALID', 'DIVIDEND_EXCEEDS_FREE_EQUITY', 'CAPITAL_EQUITY_UNCHECKED', 'DIVIDEND_ABOVE_BOARD_PROPOSAL', 'DIVIDEND_FOREIGN_HOLDER', 'DIVIDEND_NO_HOLDERS', 'CAPITAL_NO_OPEN_PERIOD'],
+  errorCodes: [...GATE_CODES, 'DIVIDEND_NOT_FOUND', 'DIVIDEND_STATUS_INVALID', 'DIVIDEND_STEP_IN_PROGRESS', 'DIVIDEND_STEP_PERIOD_LOCKED', 'DIVIDEND_VOUCHER_UNLINKED', 'DIVIDEND_EXCEEDS_FREE_EQUITY', 'CAPITAL_EQUITY_UNCHECKED', 'DIVIDEND_ABOVE_BOARD_PROPOSAL', 'DIVIDEND_FOREIGN_HOLDER', 'DIVIDEND_NO_HOLDERS', 'CAPITAL_NO_OPEN_PERIOD'],
   http: { method: 'POST', path: '/api/v1/companies/:companyId/dividends/:id/book', pathParams: { id: 'dividend_id' } },
   mcp: {
     name: 'gnubok_book_dividend',
@@ -385,11 +390,11 @@ export const dividendsPay = defineOperation({
   docs: {
     summary: 'Mark a booked dividend paid: book D 2898 / K bank, or link the payout verifikat already booked from the bank.',
     description:
-      'With journal_entry_id, links a posted verifikat that debits 2898 (what the bank feed books as Utbetald utdelning) instead of booking a second one; otherwise posts the payout through the engine on paid_on (the betalningsdag when omitted). Booking is refused while unlinked verifikat already pay the dividend\'s amount on 2898, one or several adding up to it, unless book_new is true. A verifikat belongs to one dividend only. The KU31 deadline for the year is raised. Dry-runnable.',
+      'With journal_entry_id, links a posted verifikat that debits 2898 (what the bank feed books as Utbetald utdelning) instead of booking a second one; otherwise posts the payout through the engine on paid_on (the betalningsdag when omitted). Booking is refused while unlinked verifikat already pay the dividend\'s amount on 2898, one or several adding up to it give or take less than a krona for each, unless book_new is true. With more than twelve such verifikat to choose from, a set of some of them can be missed. A verifikat belongs to one dividend only. The KU31 deadline for the year is raised. Dry-runnable.',
     useWhen: 'The dividend left the bank.',
     doNotUseFor: 'A dividend not yet booked (POST /dividends/{id}/book first).',
     pitfalls: [
-      'DIVIDEND_PAYOUT_ALREADY_BOOKED: details.candidates lists the payout verifikat already in the ledger; link one with journal_entry_id.',
+      'DIVIDEND_PAYOUT_ALREADY_BOOKED: details.candidates lists the payout verifikat already in the ledger; link one with journal_entry_id. Amounts that differ from the dividend are a guess: check that they pay this one before linking, and book a new payout with book_new when they do not. When several pay it with rounded amounts, the others can still block KU31 and K10 until the amounts add up to the öre: record no recipients for those, or the dividend is counted twice.',
       'DIVIDEND_PAYOUT_ENTRY_INVALID: the linked verifikat is not posted or does not debit 2898.',
       'DIVIDEND_ENTRY_TAKEN: another dividend already names that verifikat.',
     ],
@@ -403,7 +408,7 @@ export const dividendsPay = defineOperation({
     paid_on: z.string(),
     linked: z.boolean(),
   }),
-  errorCodes: [...GATE_CODES, 'DIVIDEND_NOT_FOUND', 'DIVIDEND_STATUS_INVALID', 'DIVIDEND_PAYOUT_ENTRY_INVALID', 'DIVIDEND_PAYOUT_ALREADY_BOOKED', 'DIVIDEND_ENTRY_TAKEN', 'DIVIDEND_FOREIGN_HOLDER', 'BOLAGET_DATES_INVALID', 'CAPITAL_NO_OPEN_PERIOD'],
+  errorCodes: [...GATE_CODES, 'DIVIDEND_NOT_FOUND', 'DIVIDEND_STATUS_INVALID', 'DIVIDEND_STEP_IN_PROGRESS', 'DIVIDEND_STEP_PERIOD_LOCKED', 'DIVIDEND_NOT_BOOKED', 'DIVIDEND_PAYOUT_ENTRY_INVALID', 'DIVIDEND_PAYOUT_ALREADY_BOOKED', 'DIVIDEND_ENTRY_TAKEN', 'DIVIDEND_FOREIGN_HOLDER', 'BOLAGET_DATES_INVALID', 'CAPITAL_NO_OPEN_PERIOD'],
   http: { method: 'POST', path: '/api/v1/companies/:companyId/dividends/:id/pay', pathParams: { id: 'dividend_id' } },
   mcp: {
     name: 'gnubok_pay_dividend',
@@ -447,7 +452,7 @@ export const dividendsCancel = defineOperation({
     decision_reversal_entry_id: z.string().nullable(),
     payout_reversal_entry_id: z.string().nullable(),
   }),
-  errorCodes: [...GATE_CODES, 'DIVIDEND_NOT_FOUND', 'DIVIDEND_STATUS_INVALID', 'DIVIDEND_CANCEL_CORRECTED', 'DIVIDEND_PAID_NOT_CANCELLABLE', 'DIVIDEND_PAYOUT_ENTRY_INVALID'],
+  errorCodes: [...GATE_CODES, 'DIVIDEND_NOT_FOUND', 'DIVIDEND_STATUS_INVALID', 'DIVIDEND_STEP_IN_PROGRESS', 'DIVIDEND_STEP_PERIOD_LOCKED', 'DIVIDEND_VOUCHER_UNLINKED', 'DIVIDEND_NOT_BOOKED', 'DIVIDEND_PAYOUT_ALREADY_BOOKED', 'DIVIDEND_CANCEL_CORRECTED', 'DIVIDEND_PAID_NOT_CANCELLABLE', 'DIVIDEND_PAYOUT_ENTRY_INVALID'],
   http: { method: 'POST', path: '/api/v1/companies/:companyId/dividends/:id/cancel', pathParams: { id: 'dividend_id' } },
   mcp: {
     name: 'gnubok_cancel_dividend',
@@ -591,6 +596,9 @@ export const shareholderContributionsCreate = defineOperation({
       'CONTRIBUTION_REPAYMENT_EXCEEDS: more than what is left of the tillskott.',
       'CONTRIBUTION_REPAYMENT_DECISION_MISSING: a repayment needs the stämma (decided_by arsstamma or extra_stamma) and its decided_on.',
       'CONTRIBUTION_REPAYMENT_EXCEEDS_FREE_EQUITY: the fritt eget kapital on the decision day does not cover it.',
+      'CONTRIBUTION_ALREADY_BOOKED: the same shareholder, day and amount is booked already, most often by this request when its answer was lost. Only for another payment: send the ids a dry run gives in same_booked_contribution_ids as besides_contribution_ids, with a new Idempotency-Key.',
+      'CAPITAL_STEP_IN_PROGRESS: an earlier try may still be under way. Wait 15 minutes; one that posted nothing is then taken back by the next try, sent with a new Idempotency-Key.',
+      'CAPITAL_VOUCHER_UNLINKED: a posted verifikat that no contribution names looks like this one. Check it and reverse it before booking again, with a new Idempotency-Key.',
     ],
     example: { request: { party_id: '9c1e…', promised_on: '2026-03-01', amount: 50000, conditional: true }, response: { data: { shareholder_contribution_id: '2f4a…', kind: 'contribution', party_id: '9c1e…', amount: 50000, journal_entry_id: '7a2b…' }, meta: META } },
   },
@@ -610,6 +618,7 @@ export const shareholderContributionsCreate = defineOperation({
       decision_id: UUID.nullish(),
       document_id: UUID.nullish().describe('The tillskott agreement in the archive.'),
       counter_account: ContributionCounterAccount.nullish(),
+      besides_contribution_ids: z.array(UUID).nullish().describe('Only when the same shareholder, day and amount is booked already and this is another payment: the ids of those (same_booked_contribution_ids in the dry run).'),
       note: NOTE.nullish(),
     })
     .strict(),
@@ -620,7 +629,7 @@ export const shareholderContributionsCreate = defineOperation({
     amount: z.number(),
     journal_entry_id: z.string(),
   }),
-  errorCodes: [...GATE_CODES, 'CONTRIBUTION_NOT_FOUND', 'CONTRIBUTION_NOT_CONDITIONAL', 'CONTRIBUTION_REPAYMENT_EXCEEDS', 'CONTRIBUTION_REPAYMENT_DECISION_MISSING', 'CONTRIBUTION_REPAYMENT_EXCEEDS_FREE_EQUITY', 'CAPITAL_EQUITY_UNCHECKED', 'BOLAGET_DATES_INVALID', 'BOLAGET_PARTY_NOT_FOUND', 'BOLAGET_PARTY_INVALID', 'BOLAGET_PERSONNUMMER_IN_APP_ONLY', 'CAPITAL_NO_OPEN_PERIOD'],
+  errorCodes: [...GATE_CODES, 'CONTRIBUTION_NOT_FOUND', 'CONTRIBUTION_NOT_CONDITIONAL', 'CONTRIBUTION_REPAYMENT_EXCEEDS', 'CONTRIBUTION_REPAYMENT_DECISION_MISSING', 'CONTRIBUTION_REPAYMENT_EXCEEDS_FREE_EQUITY', 'CONTRIBUTION_ALREADY_BOOKED', 'CAPITAL_STEP_IN_PROGRESS', 'CAPITAL_STEP_PERIOD_LOCKED', 'CAPITAL_VOUCHER_UNLINKED', 'CAPITAL_EQUITY_UNCHECKED', 'BOLAGET_DATES_INVALID', 'BOLAGET_PARTY_NOT_FOUND', 'BOLAGET_PARTY_INVALID', 'BOLAGET_PERSONNUMMER_IN_APP_ONLY', 'CAPITAL_NO_OPEN_PERIOD'],
   http: { method: 'POST', path: '/api/v1/companies/:companyId/shareholder-contributions' },
   mcp: {
     name: 'gnubok_create_shareholder_contribution',
@@ -628,7 +637,10 @@ export const shareholderContributionsCreate = defineOperation({
     description: 'Stage an aktieägartillskott (villkorat or ovillkorat): booked D bank / K 2093 (K2 15.5); or the repayment of a villkorat one, D 2093 / K bank, on a stämma decision within fritt eget kapital.',
     visibility: 'search',
     keywords: ['aktieägartillskott', 'villkorat aktieägartillskott', 'ovillkorat aktieägartillskott', 'kapitaltillskott', 'återbetalning tillskott'],
-    stage: { pendingType: 'create_shareholder_contribution', title: (input) => (input.kind === 'repayment' ? stagedTitle('create_shareholder_contribution_repayment')`Återbetalning av aktieägartillskott` : stagedTitle('create_shareholder_contribution')`Aktieägartillskott`) },
+    stage: { pendingType: 'create_shareholder_contribution', title: (input) => (input.kind === 'repayment' ? stagedTitle('create_shareholder_contribution_repayment')`Återbetalning av aktieägartillskott` : stagedTitle('create_shareholder_contribution')`Aktieägartillskott`),
+      // The approver saw which ones are booked already: the approval books this one besides those, and no other.
+      pinParams: (input, preview) => ({ ...input, besides_contribution_ids: preview.same_booked_contribution_ids ?? null }),
+    },
   },
   run: (ctx, input, { dryRun }) =>
     gated(ctx, () =>
@@ -734,7 +746,7 @@ export const capitalChangesBook = defineOperation({
       'step payment (nyemission only): D bank / K 2082 Ej registrerat aktiekapital, 2087 Bunden överkursfond (the part the decision put there) and 2097 Fri överkursfond. step registration on the Bolagsverket registration day: nyemission D 2082 / K 2081 (13:29; payment must be booked first, 13:28), fondemission D the fund / K 2081 (12:10), minskning D 2081 / K 2091 or 2890 (20:20). Dry-runnable.',
     useWhen: 'The subscription money came in, or Bolagsverket registered the change.',
     doNotUseFor: 'Recording the decision (POST /capital-changes).',
-    pitfalls: ['CAPITAL_CHANGE_NOT_PAID: book the payment before the registration.', 'CAPITAL_REPAYMENT_NOT_REPORTED (warning) on the registration of a minskning för återbetalning: KU31 or KU32 and the K10 lines for it are not made by Accounted yet.'],
+    pitfalls: ['CAPITAL_CHANGE_NOT_PAID: book the payment before the registration.', 'CAPITAL_STEP_IN_PROGRESS: an earlier try may still be under way. Wait 15 minutes; one that posted nothing is then taken back by the next try, sent with a new Idempotency-Key.', 'CAPITAL_VOUCHER_UNLINKED: a posted verifikat that no change names looks like this step. Check it and reverse it before booking again, with a new Idempotency-Key.', 'CAPITAL_REPAYMENT_NOT_REPORTED (warning) on the registration of a minskning för återbetalning: KU31 or KU32 and the K10 lines for it are not made by Accounted yet.'],
     example: { request: { capital_change_id: '5e6f…', step: 'registration', date: '2026-10-01' }, response: { data: { capital_change_id: '5e6f…', step: 'registration', journal_entry_id: '7a2b…', status: 'registered' }, meta: META } },
   },
   input: CapitalChangeBookBody.extend({ capital_change_id: UUID }).strict(),
@@ -744,7 +756,7 @@ export const capitalChangesBook = defineOperation({
     journal_entry_id: z.string(),
     status: z.enum(['decided', 'registered', 'cancelled']),
   }),
-  errorCodes: [...GATE_CODES, 'CAPITAL_CHANGE_NOT_FOUND', 'CAPITAL_CHANGE_STATUS_INVALID', 'CAPITAL_CHANGE_NOT_PAID', 'BOLAGET_DATES_INVALID', 'CAPITAL_NO_OPEN_PERIOD'],
+  errorCodes: [...GATE_CODES, 'CAPITAL_CHANGE_NOT_FOUND', 'CAPITAL_CHANGE_STATUS_INVALID', 'CAPITAL_CHANGE_NOT_PAID', 'CAPITAL_STEP_IN_PROGRESS', 'CAPITAL_STEP_PERIOD_LOCKED', 'CAPITAL_VOUCHER_UNLINKED', 'BOLAGET_DATES_INVALID', 'CAPITAL_NO_OPEN_PERIOD'],
   http: { method: 'POST', path: '/api/v1/companies/:companyId/capital-changes/:id/book', pathParams: { id: 'capital_change_id' } },
   mcp: {
     name: 'gnubok_book_capital_change',

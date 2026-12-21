@@ -378,8 +378,10 @@ export const WORKLIST_CATEGORIES = [
    * till {mottagare} gick inte igenom"), one item per invoice, opening the
    * invoice, where it is paid again. Shown in the Nu band: the supplier is
    * not paid.
-   * Pending:  the invoice's newest payment_orders row (by created_at) has
-   *           status 'rejected' or 'failed' and the invoice is still payable
+   * Pending:  the invoice's newest payment_orders row (by created_at) is one
+   *           the bank refused (bankRefusedStatus: rejected, failed, or
+   *           cancelled holding the bank's reason about the payment) and the
+   *           invoice is still payable
    *           (registered, approved, partially paid or overdue):
    *           lib/payments/orders/failed-payments.ts
    *           listInvoicesAfterFailedPayment.
@@ -641,9 +643,13 @@ export interface WorklistCounts {
    * every open bank row (open_bank_rows, rows triaged as business but never
    * booked included) and the receipts the list shows on their bank row.
    * Hem's Att bokföra row counts with them as the list does. Absent elsewhere
-   * and from older payloads.
+   * and from older payloads. feedRowsFolded, where the decision inbox is
+   * switched on (lib/env/att-gora-list-switch.ts isDecisionInboxEnabled):
+   * how many of the bank rows that list gathers into its feed rows, one per
+   * cash account (categories.ts countFeedRowsFoldedAway), so Hem's row counts
+   * them as one each too; absent elsewhere.
    */
-  toBook?: { bankRows: number; foundPairs: number }
+  toBook?: { bankRows: number; foundPairs: number; feedRowsFolded?: number }
   /**
    * True when at least one count could not be read and answered zero
    * (lib/worklist/categories.ts watchCountFailures): a zero total then does

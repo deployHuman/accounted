@@ -42,7 +42,7 @@ const WhatWeKnow = dynamic(() => import('./WhatWeKnow').then((mod) => mod.WhatWe
 const ITEM_URL = (id: string) => `/api/extensions/ext/invoice-inbox/items/${id}`
 
 /** The questions a first decision asks: what one click can answer, so its plan is read for them. */
-const FIRST_DECISION: ReadonlySet<DecisionQuestion> = new Set(['already_paid', 'invoice_paid', 'who_paid', 'book_purchase'])
+const FIRST_DECISION: ReadonlySet<DecisionQuestion> = new Set(['already_paid', 'invoice_paid', 'who_paid', 'company_card', 'book_purchase'])
 
 const SELLER_REGIONS: readonly SellerRegion[] = ['se', 'eu', 'non_eu']
 
@@ -252,11 +252,13 @@ export function FocusStage({
   ]
   const metaParts = metaFacts.filter((part): part is { text: string; sender?: boolean } => Boolean(part.text))
 
-  // The company's own invoice bought nothing, and a letter about the skattekonto is no purchase: no category is asked for.
+  // The company's own invoice bought nothing, a letter about the skattekonto is no purchase, and a purchase
+  // booked already (payment_booked) is categorised on its verifikat: no category is asked for.
   const category =
     item.extracted_data &&
     !isOwnIssuedInvoice(item.extracted_data) &&
     decision.evidence?.kind !== 'tax_account' &&
+    decision.evidence?.kind !== 'payment_booked' &&
     detail?.purchase_category !== undefined ? (
       <PurchaseCategoryChip
         itemId={item.id}

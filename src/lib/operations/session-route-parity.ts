@@ -192,6 +192,7 @@ export const SESSION_ROUTE_PARITY: Record<string, ParityEntry> = {
   'DELETE /api/byra/brand/logo': gap('P3', 'byrå brand logo'),
   // The byrå's recurring tasks per client (#4152, the machine doors #4166): the writes per client
   // company; the week across the clients is GET /api/v1/byra/tasks and gnubok_list_byra_tasks.
+  'PUT /api/byra/access/connections/:keyId/limits': uiOnly('what a connection may do is set by a person in the app, never by a connection'),
   'POST /api/byra/tasks/rules': covered([`POST ${V}/byra-tasks`, 'gnubok_create_byra_task'], 'one client per call; the dashboard takes several at once'),
   'PATCH /api/byra/tasks/rules/:id': covered([`PATCH ${V}/byra-tasks/:id`, 'gnubok_update_byra_task']),
   'DELETE /api/byra/tasks/rules/:id': covered([`DELETE ${V}/byra-tasks/:id`, 'gnubok_remove_byra_task']),
@@ -471,6 +472,7 @@ export const SESSION_ROUTE_PARITY: Record<string, ParityEntry> = {
   'POST /api/transactions/:id/match-batch': covered([`POST ${V}/transactions/:id/match-batch`, 'gnubok_match_batch_allocate']),
   'POST /api/transactions/:id/match-invoice': covered([`POST ${V}/transactions/:id/match-invoice`, 'gnubok_match_transaction_to_invoice']),
   'POST /api/transactions/:id/match-supplier-invoice': covered([`POST ${V}/transactions/:id/match-supplier-invoice`]),
+  'POST /api/transactions/:id/dismiss-supplier-suggestion': gap('P3', 'a person turns down a suggested supplier invoice for a bank row; an API client or agent books the row without the suggestion'),
   'POST /api/transactions/:id/match-expense-payout': covered([`POST ${V}/transactions/:id/match-expense-payout`, 'gnubok_match_expense_payout']),
   'POST /api/transactions/:id/match-rot-rut-payout': covered(['gnubok_settle_rot_rut_payout']),
   'POST /api/transactions/:id/refresh-exchange-rate': covered([`POST ${V}/transactions/:id/refresh-exchange-rate`]),
@@ -478,6 +480,10 @@ export const SESSION_ROUTE_PARITY: Record<string, ParityEntry> = {
   'POST /api/transactions/previous-system': covered(
     ['gnubok_bulk_ignore_transactions'],
     'the tool ignores the unbooked rows of one cash account before a date the agent names; the dashboard takes the date from the SIE import (crm#1954)',
+  ),
+  'POST /api/transactions/books-start': covered(
+    ['gnubok_bulk_ignore_transactions'],
+    'the tool ignores the unbooked rows of one cash account before a date the agent names; the dashboard does it for every bank account of a company with nothing booked here yet (the Inkorg start step)',
   ),
   'POST /api/transactions/suggest-categories': covered(['gnubok_suggest_categories']),
 
@@ -1459,5 +1465,7 @@ export const SESSION_ROUTE_PARITY: Record<string, ParityEntry> = {
  * like the single mark and the bulk booking beside it.
  * 181 -> 182: taking a wrong opening balance mark off a verifikat (#5524), a
  * gap like setting the mark.
+ * 182 -> 183: Avvisa förslaget for a supplier invoice suggested for a bank row,
+ * a person's answer in the match dialog.
  */
-export const GAP_CEILING = 182
+export const GAP_CEILING = 183

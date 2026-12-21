@@ -43,6 +43,7 @@ function job(overrides: Partial<SIEBankSweepJob> = {}): SIEBankSweepJob {
     manifest: {},
     fiscal_year_start: '2026-01-01',
     fiscal_year_end: '2026-12-31',
+    imported_at: new Date().toISOString(),
     ...overrides,
   }
 }
@@ -66,7 +67,7 @@ describe('sweepBankRowsAfterSIEImport', () => {
     mock = createQueuedMockSupabase()
     supabase = mock.supabase as unknown as SupabaseClient
     sweep.mockResolvedValue(sweepResult)
-    moveToBooks.mockResolvedValue([])
+    moveToBooks.mockResolvedValue({ moves: [], stopped: false })
   })
 
   it('claims, runs the matcher over the fiscal year as the executing user, and records the receipt', async () => {
@@ -141,10 +142,10 @@ describe('sweepBankRowsAfterSIEImport', () => {
 
   it('first moves a bank account the imported books keep on another ledger account, then sweeps the whole history', async () => {
     mock.enqueueMany([{ data: true }, { count: 300 }, { data: true }])
-    moveToBooks.mockResolvedValue([
+    moveToBooks.mockResolvedValue({ moves: [
       { cashAccountId: 'ca-busy', from: '1931', to: '1930' },
       { cashAccountId: 'ca-savings', from: '1930', to: '1931' },
-    ])
+    ], stopped: false })
 
     const receipt = await sweepBankRowsAfterSIEImport(supabase, job())
 
@@ -242,6 +243,74 @@ describe('sweepBankRowsAfterSIEImport', () => {
     })
   })
 
+  it.each([
+    ['the year', {}, [{ data: true }, { count: 4 }]],
+    ['a mailed file', { mailed_file: true }, [
+      { data: true },
+      { data: [{ id: 'k1', entry_date: '2026-03-02' }] },
+      { data: [{ id: 'l1', journal_entry_id: 'k1', account_number: '1930' }] },
+    ]],
+  ])('records no finished receipt when the matcher never saw an account of %s, so the cron sweeps again', async (_label, overrides, reads) => {
+    // The sweep goes on past an account whose run threw: it reports it, and does not throw.
+    mock.enqueueMany(reads)
+    sweep.mockResolvedValue({ ...sweepResult, errors: 1, failedAccounts: 1 })
+
+    await expect(sweepBankRowsAfterSIEImport(supabase, job(overrides))).resolves.toBeNull()
+
+    expect(mock.supabase.rpc).toHaveBeenCalledTimes(1)
+    expect(mock.supabase.rpc).not.toHaveBeenCalledWith('record_sie_import_bank_sweep', expect.anything())
+    expect(logError).toHaveBeenCalledWith(expect.any(String), expect.any(Error),
+      expect.objectContaining({ alert: true, claimed: true, attempt: 1, retried: true }))
+  })
+
+  it('covers the whole history on a retry, also with no open row in the year: the failed attempt may have moved an account', async () => {
+    mock.enqueueMany([{ data: true }, { count: 0 }, { data: true }])
+
+    const receipt = await sweepBankRowsAfterSIEImport(supabase, job({ bank_sweep: { state: 'running', attempt: 1 } }))
+
+    expect(sweep).toHaveBeenCalledWith(supabase, COMPANY, ACTOR, { skipRejectedPairs: true })
+    expect(receipt).toMatchObject({ auto_linked: 3, date_from: null, date_to: null })
+  })
+
+  it('records the last attempt with its errors, and says so, when an account still fails', async () => {
+    mock.enqueueMany([{ data: true }, { count: 4 }, { data: true }])
+    sweep.mockResolvedValue({ ...sweepResult, errors: 1, failedAccounts: 1 })
+
+    const receipt = await sweepBankRowsAfterSIEImport(
+      supabase,
+      job({ bank_sweep: { state: 'running', attempt: SIE_BANK_SWEEP_MAX_ATTEMPTS - 1 } }),
+    )
+
+    expect(receipt).toMatchObject({ auto_linked: 3, errors: 1 })
+    expect(mock.supabase.rpc).toHaveBeenLastCalledWith('record_sie_import_bank_sweep', expect.objectContaining({ p_summary: receipt }))
+    expect(logError).toHaveBeenCalledWith(expect.any(String), expect.any(Error),
+      expect.objectContaining({ alert: true, importId: IMPORT, attempt: SIE_BANK_SWEEP_MAX_ATTEMPTS }))
+  })
+
+  it('records no finished receipt when a link the matcher chose was refused, so the cron sweeps again', async () => {
+    // The run goes on past a row whose link write was refused: it only counts it.
+    mock.enqueueMany([{ data: true }, { count: 4 }])
+    sweep.mockResolvedValue({ ...sweepResult, errors: 1, failedAccounts: 0 })
+
+    await expect(sweepBankRowsAfterSIEImport(supabase, job())).resolves.toBeNull()
+
+    expect(mock.supabase.rpc).not.toHaveBeenCalledWith('record_sie_import_bank_sweep', expect.anything())
+    expect(logError).toHaveBeenCalledWith(expect.any(String), expect.any(Error),
+      expect.objectContaining({ alert: true, claimed: true, attempt: 1, retried: true }))
+  })
+
+  it('records no finished receipt when moving a bank account onto the books\' ledger account stopped, so the cron sweeps again', async () => {
+    // The move never throws: it stops on a failed read and the sweep then
+    // reads the account on the ledger account the books do not use.
+    const actual = await vi.importActual<typeof import('@/lib/bank-sync/ledger-from-books')>('@/lib/bank-sync/ledger-from-books')
+    moveToBooks.mockImplementation(actual.moveBankAccountsToBooksLedgers)
+    mock.enqueueMany([{ data: true }, { count: 4 }, { error: { message: 'statement timeout' } }])
+
+    await expect(sweepBankRowsAfterSIEImport(supabase, job())).resolves.toBeNull()
+
+    expect(mock.supabase.rpc).not.toHaveBeenCalledWith('record_sie_import_bank_sweep', expect.anything())
+  })
+
   it('says so when the failed attempt was the last the claim grants', async () => {
     mock.enqueueMany([{ data: true }, { count: 4 }])
     sweep.mockRejectedValue(new Error('statement timeout'))
@@ -316,14 +385,41 @@ describe('runPendingSIEBankSweeps', () => {
     const [columns] = mock.findCall('sie_imports', 'select') as [string]
     expect(columns.split(',').map((column) => column.trim())).toEqual([
       'id', 'company_id', 'user_id', 'execution_actor_id', 'job_state', 'job_kind', 'mailed_file',
-      'fiscal_year_start', 'fiscal_year_end', 'bank_sweep',
+      'fiscal_year_start', 'fiscal_year_end', 'imported_at', 'bank_sweep',
     ])
     expect(mock.findCalls('sie_imports', 'select')).toHaveLength(1)
     const since = mock.findCall('sie_imports', 'gte') as [string, string]
-    expect(since[0]).toBe('imported_at')
+    // Every import and every claim or reopen of a receipt writes its row.
+    expect(since[0]).toBe('updated_at')
     const ageMs = Date.now() - new Date(since[1]).getTime()
     expect(ageMs).toBeGreaterThan(23.9 * 3_600_000)
     expect(ageMs).toBeLessThan(24.1 * 3_600_000)
+  })
+
+  it('nominates an import of any age whose receipt a bank sweep reopened, and no other old one', async () => {
+    const daysAgo = new Date(Date.now() - 3 * 86_400_000).toISOString()
+    const reopened = { ...job({ imported_at: daysAgo }), bank_sweep: { state: 'running', started_at: new Date().toISOString(), attempt: 1 } }
+    const old = { ...job({ id: '66666666-6666-4666-8666-666666666666', imported_at: daysAgo }), bank_sweep: { state: 'running', started_at: daysAgo, attempt: 5 } }
+    mock.enqueueMany([{ data: [old, reopened] }, { data: true }, { count: 0 }, { data: true }])
+
+    const result = await runPendingSIEBankSweeps({ supabase })
+
+    expect(result).toEqual({ considered: 1, swept: 1 })
+    expect(mock.supabase.rpc).toHaveBeenNthCalledWith(1, 'claim_sie_import_bank_sweep', { p_company_id: COMPANY, p_import_id: IMPORT })
+    // Claimed as the second attempt: a retry, over the whole history.
+    expect(sweep).toHaveBeenCalledWith(supabase, COMPANY, ACTOR, { skipRejectedPairs: true })
+  })
+
+  it('sweeps an import never tried before those that keep failing, so they cannot take every slot', async () => {
+    const failing = Array.from({ length: 10 }, (_, i) => ({
+      ...job({ id: `77777777-7777-4777-8777-77777777777${i}` }),
+      bank_sweep: { state: 'running', attempt: SIE_BANK_SWEEP_MAX_ATTEMPTS },
+    }))
+    mock.enqueueMany([{ data: [...failing, { ...job(), bank_sweep: null }] }, { data: true }, { count: 0 }, { data: true }])
+
+    await runPendingSIEBankSweeps({ supabase })
+
+    expect(mock.supabase.rpc).toHaveBeenNthCalledWith(1, 'claim_sie_import_bank_sweep', { p_company_id: COMPANY, p_import_id: IMPORT })
   })
 
   it('reads the manifest only for a pending row without fiscal-year columns, and sweeps its sealed year', async () => {

@@ -73,6 +73,7 @@ import {
 import { DIMENSION_RULE_TYPES, ruleValueProblem } from '@/lib/dimensions/rule-value'
 import { validateEmployeeBankAccount } from '@/lib/payments/bank-account'
 import { validateJamkning } from '@/lib/salary/jamkning-rules'
+import { needsTaxTable } from '@/lib/salary/tax-table-rule'
 import { ABSENCE_TYPES } from '@/lib/salary/absence-types'
 import { FORA_FOK_ID_FORMAT, FORA_FOK_ID_PATTERN, validateForaMarkup } from '@/lib/salary/fora/markup'
 import {
@@ -152,7 +153,7 @@ import { lineQuantityIssue, LINE_QUANTITY_MESSAGES } from '@/lib/invoices/line-q
 import { amountOnlyIssueField, amountOnlyLineIssue, AMOUNT_ONLY_LINE_MESSAGES } from '@/lib/invoices/amount-only-line'
 import { SEND_ORDER_WAYS } from '@/lib/invoices/send-order'
 import { CUSTOMER_PEPPOL_ID_MESSAGES, parseCustomerPeppolId } from '@/lib/invoices/peppol-identifiers'
-import { VoucherWhoFilterSchema } from '@/lib/bookkeeping/voucher-actor'
+import { VOUCHER_WHO_FILTERS } from '@/lib/bookkeeping/voucher-actor'
 import { JOURNAL_ENTRY_SOURCE_TYPES } from '@/lib/bookkeeping/journal-entry-source-types'
 import { PAY_TYPE_ITEM_TYPES } from '@/lib/salary/pay-type-item-types'
 
@@ -3334,6 +3335,7 @@ export const WebshopStoreSettingsUpdateSchema = z
             voucher_series: z.string().regex(/^[A-Z]$/, 'Verifikationsserie måste vara en bokstav A-Z').nullish(),
           }),
           z.object({ mode: z.literal('invoice') }),
+          z.object({ mode: z.literal('not_booked') }),
         ]),
       )
       .optional(),
@@ -3919,6 +3921,11 @@ export const MatchRotRutPayoutSchema = z
 /** Bank outflow → the registered utlägg it repays (one person). */
 export const MatchExpensePayoutSchema = z.object({
   claim_ids: z.array(uuid).min(1).max(200),
+})
+
+/** "Avvisa förslaget": the suggested supplier invoice the person saw. */
+export const DismissSupplierSuggestionSchema = z.object({
+  supplier_invoice_id: uuid,
 })
 
 export const MatchSupplierInvoiceSchema = z.object({
@@ -5361,7 +5368,7 @@ export const VoucherGapQuerySchema = z.object({
  * "who booked" quick filter (lib/bookkeeping/voucher-actor.ts).
  */
 export const JournalEntryListQuerySchema = z.object({
-  who: VoucherWhoFilterSchema.optional(),
+  who: z.enum(VOUCHER_WHO_FILTERS).optional(),
 })
 
 /** GET /api/bookkeeping/voucher-series-summary: the series line of one räkenskapsår. */
@@ -5740,7 +5747,9 @@ const EmployeeSchemaBase = z.object({
   monthly_salary: z.number().nonnegative().optional(),
   hourly_rate: z.number().nonnegative().optional(),
   tax_table_number: z.number().int().min(29).max(42).optional(),
-  tax_column: z.number().int().min(1).max(6).default(1),
+  // No default here: v1 and MCP choose it from the age when it is left out
+  // (lib/salary/resolve-tax-column.ts); elsewhere the database says 1.
+  tax_column: z.number().int().min(1).max(6).optional(),
   tax_municipality: z.string().max(100).optional(),
   is_sidoinkomst: z.boolean().default(false),
   f_skatt_status: FSkattStatusSchema.default('a_skatt'),
@@ -5801,6 +5810,11 @@ const EmployeeSchemaBase = z.object({
   // while the company's salary_regional_support is on. No default here: left
   // out, the database says false.
   regional_support: z.boolean().optional(),
+  // Idrottsersättning (migration 20261220180537, lib/salary/sports-compensation.ts):
+  // no skatteavdrag and no avgifter, declared in FK131. Only an ideell
+  // förening; the form is checked in employee-commands.ts. No default here
+  // either.
+  sports_compensation: z.boolean().optional(),
 })
 
 export const CreateEmployeeSchema = EmployeeSchemaBase.superRefine((data, ctx) => {
@@ -5822,8 +5836,8 @@ export const CreateEmployeeSchema = EmployeeSchemaBase.superRefine((data, ctx) =
     })
   }
 
-  // Tax table required for A-skatt employees (not sidoinkomst)
-  if (data.f_skatt_status === 'a_skatt' && !data.is_sidoinkomst && !data.tax_table_number) {
+  // Tax table required for A-skatt employees (tax-table-rule.ts)
+  if (needsTaxTable(data) && !data.tax_table_number) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
       message: 'Skattetabell krävs för A-skatt anställda (baseras på folkbokföringskommun)',
@@ -7536,6 +7550,10 @@ export const CreateSalesOrderSchema = z.object({
 // invoiced quantity); lines without an id are new; omitted ids are deleted.
 export const UpdateSalesOrderSchema = CreateSalesOrderSchema.partial().extend({
   items: z.array(SalesOrderItemSchema).min(1).max(500).optional(),
+  // Where the goods go: the answer an order for goods sold abroad needs when
+  // it gets another customer. Null: the customer's card decides the VAT.
+  // Omitted, the order keeps what it states.
+  delivery_country: InvoiceVatOverrideShape.delivery_country,
 })
 
 export const SalesOrderTransitionSchema = z.object({

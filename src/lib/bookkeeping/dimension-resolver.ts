@@ -14,12 +14,18 @@ import {
   DimensionValidationError,
   type DimensionValidationIssue,
 } from '@/lib/bookkeeping/dimension-errors'
+import {
+  DIMENSION_CODE_MAX_LENGTH,
+  DIMENSION_CODE_RE,
+  DIMENSION_KEY_RE,
+  normalizeLineDimensions,
+  type DimensionAliasInput,
+  type LineDimensions,
+} from '@/lib/bookkeeping/dimension-bag'
 
-/** SIE dimension numbers with first-class mirror columns. */
-export const DIM_COST_CENTER = '1'
-export const DIM_PROJECT = '6'
-
-export type LineDimensions = Record<string, string>
+// The parts without Zod, for the modules a page's first load reaches.
+export { DIM_COST_CENTER, DIM_PROJECT, mergeDimensionBags, normalizeLineDimensions } from '@/lib/bookkeeping/dimension-bag'
+export type { DimensionAliasInput, LineDimensions } from '@/lib/bookkeeping/dimension-bag'
 
 /**
  * THE schema for a dimensions bag ({sie_dim_no: object_code}): the single
@@ -29,49 +35,9 @@ export type LineDimensions = Record<string, string>
  * layers cannot drift. Keys are canonical SIE dimension numbers (no leading
  * zeros); values must not contain characters that break SIE field framing.
  */
-export const DimensionKeySchema = z.string().regex(/^[1-9]\d*$/, 'Dimensionsnyckel måste vara ett SIE-dimensionsnummer')
-export const DimensionCodeSchema = z.string().min(1).max(40).regex(/^[^"{}]+$/, 'Dimensionskod får inte innehålla ", { eller }')
+export const DimensionKeySchema = z.string().regex(DIMENSION_KEY_RE, 'Dimensionsnyckel måste vara ett SIE-dimensionsnummer')
+export const DimensionCodeSchema = z.string().min(1).max(DIMENSION_CODE_MAX_LENGTH).regex(DIMENSION_CODE_RE, 'Dimensionskod får inte innehålla ", { eller }')
 export const DimensionsBagSchema = z.record(DimensionKeySchema, DimensionCodeSchema)
-
-export interface DimensionAliasInput {
-  dimensions?: LineDimensions | null
-  cost_center?: string | null
-  project?: string | null
-}
-
-/**
- * Merge the explicit `dimensions` bag with the deprecated cost_center/project
- * aliases into one canonical map. The explicit bag wins per key; aliases only
- * fill keys the bag does not set. Empty/blank values and non-numeric keys are
- * dropped so the stored map never carries junk entries.
- */
-export function normalizeLineDimensions(line: DimensionAliasInput): LineDimensions {
-  const out: LineDimensions = {}
-
-  const costCenter = line.cost_center?.trim()
-  if (costCenter) out[DIM_COST_CENTER] = costCenter
-  const project = line.project?.trim()
-  if (project) out[DIM_PROJECT] = project
-
-  if (line.dimensions) {
-    for (const [key, value] of Object.entries(line.dimensions)) {
-      if (!/^\d+$/.test(key) || Number(key) < 1) continue
-      // Canonical numeric form: '01' and '1' must land on the same key, or
-      // lineDimensionColumns misses the mirror and reports split the value.
-      const dimNo = String(Number(key))
-      const trimmed = typeof value === 'string' ? value.trim() : ''
-      if (!trimmed) {
-        // Explicit empty string in the bag means "clear this dimension": it
-        // must also override a non-empty alias, so remove any alias-filled key.
-        delete out[dimNo]
-        continue
-      }
-      out[dimNo] = trimmed
-    }
-  }
-
-  return out
-}
 
 /**
  * Boundary validator for an untyped dimensions bag (staged pending-operation
@@ -92,25 +58,6 @@ export function coerceDimensionsBag(raw: unknown): LineDimensions | undefined {
   if (!parsed.success) return undefined
   const dims = normalizeLineDimensions({ dimensions: parsed.data })
   return Object.keys(dims).length > 0 ? dims : undefined
-}
-
-/**
- * Merge a line/item-level dimensions bag over a document-level default
- * (producers, PR7: invoice default_dimensions under item.dimensions). The
- * override wins per key; an explicit empty-string override clears the key:
- * the same clear-semantics as normalizeLineDimensions, which does the final
- * cleanup. Returns undefined when the merged bag is empty so callers can
- * assign it to an optional field without writing `{}` noise.
- */
-export function mergeDimensionBags(
-  base?: LineDimensions | null,
-  override?: LineDimensions | null
-): LineDimensions | undefined {
-  if (!base && !override) return undefined
-  const merged = normalizeLineDimensions({
-    dimensions: { ...(base ?? {}), ...(override ?? {}) },
-  })
-  return Object.keys(merged).length > 0 ? merged : undefined
 }
 
 /**

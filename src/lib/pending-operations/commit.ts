@@ -218,11 +218,14 @@ import { maskPersonnummerInText } from '@/lib/salary/personnummer-format'
 import { PartialCommitError } from '@/lib/pending-operations/errors'
 import { fixableRefusalFor } from './fixable-refusals'
 import { getEmailService, type EmailService } from '@/lib/email/service'
+import { sendOutcome } from '@/lib/email/send-outcome'
 import { resolveInvoiceSender } from '@/lib/email/invoice-sender'
 import { hasCapability, capabilityBlockedError } from '@/lib/entitlements/has-capability'
 import { CAPABILITY, PAID_OPERATION_CAPABILITY_MAP } from '@/lib/entitlements/keys'
 import { freeEmailLimitRefusal } from '@/lib/usage/free-email'
 import { isSandboxCompany, SANDBOX_BLOCKED_MESSAGE_SV } from '@/lib/sandbox/guard'
+import { limitRefusal, limitsAt } from '@/lib/permissions/connection-limits'
+import { pendingTypeDoor } from '@/lib/permissions/doors'
 import { exceedsUnattendedLimit, unattendedCeiling } from './unattended-limit'
 import {
   generateInvoiceEmailHtml,
@@ -457,13 +460,14 @@ export interface CommitOptions {
    */
   duplicateReview?: { expectedJournalEntryId?: string }
   /**
-   * The approval runs on the person's own session client (the app's single
-   * and bulk approval doors), so the session's active company decides where
-   * it may write, and a switch in another tab moves it mid-run. A batch
-   * executor (bulk_send_invoices) stops at an item that failed because the
-   * session no longer writes in this company (failedForCompanyContext),
-   * instead of failing every item left with the wrong reason. Unset for a
-   * key, an agent or a grant, which have no active company to switch.
+   * For a door that commits on the person's own session client, whose
+   * active company decides where it may write, so that a switch in another
+   * tab moves it mid-run. A batch executor (bulk_send_invoices) then stops at
+   * an item that failed because the session no longer writes in this company
+   * (failedForCompanyContext), instead of failing every item left with the
+   * wrong reason. No door sets it today: the app's approval doors commit
+   * pinned to their company (approval-client.ts), and a key, an agent or a
+   * grant has no active company to switch.
    */
   stopAtCompanySwitch?: boolean
 }
@@ -2878,6 +2882,7 @@ async function commitMarkInvoicePaid(
           error: getErrorEntry(settled.code)?.message_sv ?? settled.code,
           errorCode: settled.code,
           status: getErrorEntry(settled.code)?.httpStatus ?? 400,
+          ...(settled.code === 'VOUCHER_POSTED_NOT_LINKED' ? { data: settled.details } : {}),
         }
     }
   }
@@ -2941,7 +2946,12 @@ async function commitCreditNoteRefund(
       return { error: 'Återbetalningen kunde inte registreras.', status: 500 }
     }
     const { code, status } = describeRefundFailure(refund)
-    return { error: getErrorEntry(code)?.message_sv ?? code, errorCode: code, status }
+    return {
+      error: getErrorEntry(code)?.message_sv ?? code,
+      errorCode: code,
+      status,
+      ...(refund.code === 'VOUCHER_POSTED_NOT_LINKED' ? { data: refund.details } : {}),
+    }
   }
   return {
     data: {
@@ -3016,6 +3026,21 @@ async function commitSendInvoiceToMailbox(
     status: entry?.httpStatus ?? 400,
     ...(outcome.details || ownEnglish ? { data: { ...(outcome.details ?? {}), ...(ownEnglish ?? {}) } } : {}),
     ...(typeof journalEntryId === 'string' ? { partialPostedIds: { journal_entry_id: journalEntryId } } : {}),
+  }
+}
+
+/**
+ * The mail provider gave no clear answer: the customer may hold the document
+ * already, so the answer asks to check before anything is sent again. A
+ * verifikat this send posted lands the operation in failed_partial.
+ */
+function unconfirmedSendResult(postedJournalEntryId: string | null): ExecutorResult {
+  const entry = getErrorEntry('INVOICE_SEND_UNCONFIRMED')
+  return {
+    error: entry?.message_sv ?? 'Mejlet kan ha kommit fram. Fråga kunden innan du skickar igen.',
+    errorCode: 'INVOICE_SEND_UNCONFIRMED',
+    status: entry?.httpStatus ?? 502,
+    ...(postedJournalEntryId ? { partialPostedIds: { journal_entry_id: postedJournalEntryId } } : {}),
   }
 }
 
@@ -3182,13 +3207,23 @@ async function commitSendCreditNote(
     })
     return { error: 'Utskicksinformationen kunde inte sparas. Ingen e-post skickades.', status: 500 }
   }
-  if (!result.success) return { error: `Failed to send email: ${result.error}`, status: 500 }
+  const outcome = sendOutcome(result)
+  if (outcome === 'refused') return { error: `Failed to send email: ${result.error}`, status: 500 }
 
   // The delivered PDF as underlag on the credit's verifikat, as the route links it.
   if (creditNote.journal_entry_id) {
     try {
       await linkToJournalEntry(supabase, companyId, result.documentId, creditNote.journal_entry_id, linkBasisColumns('system_derived'))
     } catch { /* non-blocking */ }
+  }
+
+  if (outcome === 'unknown') {
+    log.error('credit note email: the provider gave no clear answer (agent send)', new Error(result.error ?? 'unknown'), {
+      companyId,
+      invoiceId: creditNote.id,
+      deliveryId: result.deliveryId,
+    })
+    return unconfirmedSendResult(null)
   }
 
   return {
@@ -3451,6 +3486,7 @@ async function commitSendInvoice(
       error: issued.reason ?? getErrorEntry(issued.errorCode)?.message_sv ?? 'Fakturan kunde inte bokföras.',
       errorCode: issued.errorCode,
       status: getErrorEntry(issued.errorCode)?.httpStatus ?? 500,
+      ...(issued.errorCode === 'VOUCHER_POSTED_NOT_LINKED' ? { data: issued.details } : {}),
     }
   }
   const journalEntryId = issued.journalEntryId
@@ -3524,9 +3560,13 @@ async function commitSendInvoice(
     })
   }
 
-  if (!result.success) {
+  const outcome = sendOutcome(result)
+  if (outcome === 'refused') {
     return issuedButNotDelivered({ error: `Failed to send email: ${result.error}`, status: 500 })
   }
+
+  // The mail left, or may have: with no clear answer the invoice stays issued
+  // and is finished the same way, and the answer below says so.
 
   if (isRealInvoice && journalEntryId) {
     try {
@@ -3535,6 +3575,15 @@ async function commitSendInvoice(
   }
 
   await emitInvoiceSent({ supabase, companyId, userId, invoice: invoice as Invoice, settings: company as CompanySettings, log })
+
+  if (outcome === 'unknown') {
+    log.error('invoice email: the provider gave no clear answer (agent send)', new Error(result.error ?? 'unknown'), {
+      companyId,
+      invoiceId,
+      deliveryId: result.deliveryId,
+    })
+    return unconfirmedSendResult(journalEntryId)
+  }
 
   const warnings = [
     // The raw provider/DB reason is logged above; the agent-facing text stays Swedish.
@@ -3571,9 +3620,9 @@ async function commitSendInvoice(
  * rule matches is refused here, never stamped as reviewed (accounted#130),
  * as the Inkorg's bulk booking does.
  *
- * In the app the batch runs on the person's own session (stopAtCompanySwitch,
- * set by the app's approval doors), whose writes the active company admits,
- * and a switch in another tab moves it mid-batch. A draft that fails because
+ * On a person's own session (stopAtCompanySwitch, for a door that commits
+ * on it), whose writes the active company admits, a switch in another tab
+ * moves the batch mid-way. A draft that fails because
  * the session no longer writes in this company (failedForCompanyContext)
  * stops the batch, as the bulk Bokför does: that draft and the ones after it
  * are answered not sent with ACTIVE_COMPANY_CHANGED instead of the wrong
@@ -3653,6 +3702,7 @@ async function commitBulkSendInvoices(
         const issued =
           !!journalEntryId ||
           sent.errorCode === 'INVOICE_SEND_ISSUED_NOT_DELIVERED' ||
+          sent.errorCode === 'INVOICE_SEND_UNCONFIRMED' ||
           sent.errorCode === 'INVOICE_MARK_SENT_BOOKING_UNREAD'
         const switched = await companySwitched(sent)
         if (switched && !issued) {
@@ -3705,8 +3755,10 @@ async function commitBulkSendInvoices(
     }
   }
 
+  // A mail that may have arrived did happen: the rows name each such invoice.
   const nothingHappened =
-    failures.length === results.length && results.every((r) => !r.journal_entry_id)
+    failures.length === results.length &&
+    results.every((r) => !r.journal_entry_id && r.error_code !== 'INVOICE_SEND_UNCONFIRMED')
   if (nothingHappened && failures.every((f) => f.key === failures[0].key)) {
     const first = failures[0]
     if (first.thrown !== undefined) throw first.thrown
@@ -3817,6 +3869,7 @@ async function commitMarkInvoiceSent(
           error: issued.messageSv ?? entry?.message_sv ?? issued.errorCode,
           errorCode: issued.errorCode,
           status: entry?.httpStatus ?? 400,
+          ...(issued.errorCode === 'VOUCHER_POSTED_NOT_LINKED' ? { data: issued.details } : {}),
         }
       }
     }
@@ -7225,6 +7278,24 @@ export async function commitPendingOperation(
       ),
       progress,
     )
+  // What the byrå lets the approving connection do at this client. Off the
+  // request's actor scope when the caller did not hand it over, so no approval
+  // door has to know of it. Refused before anything runs: the operation stays
+  // pending for a person. A person's own approval carries no limits.
+  const limited = limitRefusal(
+    limitsAt(opts.actor?.connectionLimits ?? getActor()?.connectionLimits, companyId),
+    pendingTypeDoor(pendingOp.operation_type, operationForPendingType(pendingOp.operation_type)),
+    { action: 'approve' },
+  )
+  if (limited) {
+    return {
+      status: 'failed',
+      error: getErrorEntry(limited)?.message_sv ?? limited,
+      http_status: 403,
+      code: limited,
+      operation_status: 'pending',
+    }
+  }
   if (!opts.actor) return run()
   // The key's unattended ceiling is the operation's, priced on its preview
   // before the claim below, where a refusal keeps it pending. The executor
