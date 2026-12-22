@@ -1055,7 +1055,7 @@ function mapErrorMessage(error: unknown, options: GetErrorMessageOptions): strin
       }
 
       if (structured.code === 'NO_OPEN_PERIOD_FOR_DATE') {
-        return `Det finns ingen räkenskapsperiod som täcker det valda datumet. Skapa eller öppna räkenskapsåret först, under Inställningar → Bokföring → Räkenskapsår. ${EXTEND_FIRST_FISCAL_YEAR_SV}`
+        return `Det finns ingen räkenskapsperiod som täcker det valda datumet. Skapa eller öppna räkenskapsåret först, under Inställningar → Bokföring och skatt → Räkenskapsår. ${EXTEND_FIRST_FISCAL_YEAR_SV}`
       }
 
       // TARGET_PERIOD_CLOSED has no branch here: the registry's sentence (both
@@ -1125,7 +1125,7 @@ function mapErrorMessage(error: unknown, options: GetErrorMessageOptions): strin
         const rootPart = details?.chainRootVoucher
           ? ` (ursprungsverifikat ${details.chainRootVoucher})`
           : ''
-        return `${depthPart}${rootPart}. Räkna ut nettoeffekten av hela kedjan och gör EN rättelse istället, eller skicka allow_deep_chain=true för att rätta ändå.`
+        return `${depthPart}${rootPart}. Räkna ut nettoeffekten av hela kedjan och gör EN rättelse i stället, eller skicka allow_deep_chain=true för att rätta ändå.`
       }
 
       if (structured.code === 'BOOKKEEPING_DATABASE_ERROR' || structured.code === 'PERIOD_LOCKED') {

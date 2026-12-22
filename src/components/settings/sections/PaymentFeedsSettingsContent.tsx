@@ -8,7 +8,7 @@ import { useToast } from '@/components/ui/use-toast'
 import { DestructiveConfirmDialog, useDestructiveConfirm } from '@/components/ui/destructive-confirm-dialog'
 import { SettingsLoadingSkeleton } from '@/components/settings/SettingsLoadingSkeleton'
 import {
-  SettingsBackLink,
+  KallorBackLink,
   SettingsGroup,
   SettingsInput,
   SettingsRow,
@@ -38,6 +38,8 @@ import { useCanWrite } from '@/lib/hooks/use-can-write'
 import { useBasCatalog } from '@/lib/hooks/use-bas-catalog'
 import { useAccounts, useCashAccounts } from '@/lib/reference-data/hooks'
 import { formatDate } from '@/lib/utils'
+import { SettingsSaveBar } from '@/components/settings/SettingsFormWrapper'
+import { paymentFeedLabel } from '@/lib/webshop-orders/payment-feeds/provider-label'
 
 const API = '/api/webshop-orders/payment-feeds'
 
@@ -132,7 +134,7 @@ export function PaymentFeedsSettingsContent() {
   const disconnect = (connection: PaymentFeedConnectionJson) =>
     confirm(
       {
-        title: t('disconnect_title', { provider: connection.provider_name }),
+        title: t('disconnect_title', { provider: paymentFeedLabel(connection.provider_name) }),
         description: t('disconnect_description'),
         confirmLabel: t('disconnect_confirm'),
       },
@@ -141,7 +143,7 @@ export function PaymentFeedsSettingsContent() {
 
   return (
     <div>
-      <SettingsBackLink href="/settings/connections" label={tNav('connections')} />
+      <KallorBackLink />
       <SettingsSectionHeader title={tNav('payment_feeds')} intro={tIntro('payment_feeds')} />
 
       {connections === null ? (
@@ -196,7 +198,7 @@ export function PaymentFeedsSettingsContent() {
                 </SettingsRow>
               ) : (
                 offered.map((provider) => (
-                  <SettingsRow key={provider.ref} label={<MarkedLabel provider={provider.displayName}>{provider.displayName}</MarkedLabel>} help={provider.setupNoteSv ?? undefined}>
+                  <SettingsRow key={provider.ref} label={<MarkedLabel provider={provider.displayName}>{paymentFeedLabel(provider.displayName)}</MarkedLabel>} help={provider.setupNoteSv ?? undefined}>
                     <SettingsRowEnd>
                       <Button
                         variant="outline"
@@ -244,7 +246,7 @@ export function PaymentFeedsSettingsContent() {
 }
 
 function connectionLabel(connection: PaymentFeedConnectionJson): string {
-  return `${connection.provider_name} (${connection.merchant_name ?? connection.merchant_ref})`
+  return `${paymentFeedLabel(connection.provider_name)} (${connection.merchant_name ?? connection.merchant_ref})`
 }
 
 /** A row's label behind the provider's mark, as the rows on Kopplingar start. */
@@ -511,7 +513,7 @@ function ConnectionSettings({
             <SettingsRow
               label={t('payouts_account_label')}
               htmlFor={`payment-feed-payouts-account-${connection.id}`}
-              help={t('payouts_account_help', { provider: connection.provider_name })}
+              help={t('payouts_account_help', { provider: paymentFeedLabel(connection.provider_name) })}
               align="baseline"
             >
               <AccountCombobox
@@ -529,16 +531,18 @@ function ConnectionSettings({
         </SettingsGroup>
       ) : null}
 
-      {dirty ? (
-        <div className="sticky bottom-0 flex items-center gap-4 border-t border-border bg-background px-1 pb-3 pt-4">
-          <Button loading={saving} disabled={!canWrite} onClick={() => void save()}>
-            {t('save')}
-          </Button>
-          <Button variant="ghost" disabled={saving} onClick={() => setDraft(connection.resolved_settings)}>
+      <SettingsSaveBar
+        visible={dirty}
+        saving={saving}
+        saved={false}
+        canWrite={canWrite}
+        onSave={() => void save()}
+        secondary={
+          <Button variant="ghost" disabled={saving} tabIndex={dirty ? 0 : -1} onClick={() => setDraft(connection.resolved_settings)}>
             {t('discard')}
           </Button>
-        </div>
-      ) : null}
+        }
+      />
     </>
   )
 }

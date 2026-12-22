@@ -454,6 +454,7 @@ import { checkInvoiceMailboxSend } from '@/lib/invoices/digital-mailbox-send'
 import { withAmountToPay, type AmountToPayRow } from '@/lib/invoices/amount-to-pay-fields'
 import { withPaymentReference, type PaymentReferenceRow } from '@/lib/invoices/payment-reference-fields'
 import { withInvoiceReminders } from '@/lib/invoices/reminder-fields'
+import { withInvoiceReadFields } from '@/lib/invoices/read-fields'
 import {
   ensureCompanyDimensions,
   fetchDimensionRegistry,
@@ -777,7 +778,7 @@ import { correctionChainDepth, CORRECTION_CHAIN_GUARD_DEPTH } from '@/lib/core/b
 import { voucherOwnerOrNull } from '@/lib/core/bookkeeping/voucher-owner'
 import { negatesOriginal } from '@/lib/core/bookkeeping/correction-shape'
 import { getSuggestedCategories, buildMerchantHistory, merchantHistoryFor, type SuggestedCategory } from '@/lib/transactions/category-suggestions'
-import { proposeForTransactions } from '@/lib/transactions/propose'
+import { proposeForTransactions, proposeOwnTransfers } from '@/lib/transactions/propose'
 import { groupForAccount } from '@/lib/bookkeeping/template-groups'
 import { getDefaultAccountForCategory } from '@/lib/bookkeeping/category-mapping'
 import { isAutoLearnedMappingRule, mappingRulesBesideSwitchedOff, mappingRulesRead } from '@/lib/bookkeeping/mapping-engine'
@@ -4344,7 +4345,7 @@ function lockedPeriodLinkError(total: number, periods: LockedLinkPeriod[], other
       ? 'is locked: unlock it with gnubok_unlock_period'
       : p.reopen_tool === 'gnubok_reopen_fiscal_period_external'
         ? 'is marked closed in the previous system: reopen it with gnubok_reopen_fiscal_period_external'
-        : 'was closed by a year-end run here: only the company owner can reopen it, in the app (Inställningar → Bokföring → Räkenskapsår), while its årsredovisning is not signed, adopted or filed'
+        : 'was closed by a year-end run here: only the company owner can reopen it, in the app (Inställningar → Bokföring och skatt → Räkenskapsår), while its årsredovisning is not signed, adopted or filed'
     return `fiscal_year ${p.fiscal_year} (fiscal_period_id ${p.fiscal_period_id}, ${rows(p.row_count)}) ${state}.`
   })
   const reopenable = periods.filter((p) => p.reopen_tool !== null)
@@ -4360,7 +4361,7 @@ function lockedPeriodLinkError(total: number, periods: LockedLinkPeriod[], other
       description:
         'Reopen the year, stage the links again, then lock or klarmarkera it again: gnubok_reopen_fiscal_period_external ' +
         'for a year marked closed in the previous system, gnubok_unlock_period for a locked year that is not closed. ' +
-        'A year closed by a year-end run here is reopened only by the company owner in the app (Inställningar → Bokföring → ' +
+        'A year closed by a year-end run here is reopened only by the company owner in the app (Inställningar → Bokföring och skatt → ' +
         'Räkenskapsår) while its årsredovisning is not signed, adopted or filed; there is no API or MCP door. A year that ' +
         'stays closed keeps the document archived unlinked.',
       ...(first ? { tool: first.reopen_tool } : {}),
@@ -9401,7 +9402,7 @@ export const tools: McpTool[] = [
         skatteverket_connection: {
           type: 'object',
           description:
-            'Connection status and grant detail, if connected. needs_reconsent requires a person using BankID in Settings → Connections → Skatteverket; warn before SKV work. filing.ready: can THIS user file.',
+            'Connection status and grant detail, if connected. needs_reconsent requires a person using BankID in Settings → Sources → Skatteverket; warn before SKV work. filing.ready: can THIS user file.',
         },
       },
       required: ['company', 'user_name', 'atoms', 'memory', 'recommended_tools'],
@@ -10715,7 +10716,14 @@ export const tools: McpTool[] = [
       const limit = Number(args.limit) || undefined
       const offset = Number(args.offset) || undefined
       const { since, until } = sinceUntilArgs(args)
-      return resolveAgentWorklist(supabase, companyId, { limit, offset, since, until })
+      return resolveAgentWorklist(supabase, companyId, {
+        limit,
+        offset,
+        since,
+        until,
+        // An unbooked transfer between own accounts is booked, not searched for.
+        ownTransfersOf: (ids) => proposeOwnTransfers(supabase, companyId, ids),
+      })
     },
   },
 
@@ -11798,16 +11806,14 @@ export const tools: McpTool[] = [
       // figure the books carry, amount_to_pay the "Att betala" its PDF prints
       // (öresavrundning, then any ROT/RUT deduction), from the helper the v1
       // invoice responses use, so the two surfaces cannot disagree.
-      const priced = await withAmountToPay(
+      // crm#1886: the reference each invoice's PDF asks the payer to quote,
+      // and the reminders sent for each invoice, from the projection the v1
+      // responses use.
+      const reminded = await withInvoiceReadFields(
         supabase,
         companyId,
-        rows.slice(0, limit) as unknown as Array<AmountToPayRow & PaymentReferenceRow & Record<string, unknown>>,
+        rows.slice(0, limit) as unknown as Array<AmountToPayRow & PaymentReferenceRow & { id: string } & Record<string, unknown>>,
       )
-      // crm#1886: the reference each invoice's PDF asks the payer to quote,
-      // from the projection the v1 responses use.
-      const referenced = await withPaymentReference(supabase, companyId, priced)
-      // The reminders sent for each invoice, as the v1 responses report them.
-      const reminded = await withInvoiceReminders(supabase, companyId, referenced)
       const invoices = reminded.map((inv) => ({
         id: inv.id,
         invoice_number: inv.invoice_number,
@@ -12154,17 +12160,18 @@ export const tools: McpTool[] = [
       }
 
       // crm#1568: what the invoice asks the customer for, from the helper the
-      // v1 invoice responses use (gnubok_list_invoices reports the same).
-      const [{ amount_to_pay, ore_rounding_amount }] = await withAmountToPay(supabase, companyId, [
-        invoice as unknown as AmountToPayRow,
-      ])
+      // v1 invoice responses use (gnubok_list_invoices reports the same);
       // crm#1886: the reference the PDF prints, as gnubok_list_invoices and
-      // the v1 responses report it.
-      const [{ payment_reference, payment_reference_type }] = await withPaymentReference(supabase, companyId, [
-        invoice as unknown as PaymentReferenceRow,
-      ])
-      const [{ reminder_level, reminder_sent_at, reminder_count }] = await withInvoiceReminders(supabase, companyId, [
-        { id: invoice.id, status: invoice.status },
+      // the v1 responses report it; and the reminders sent. Independent
+      // reads, side by side.
+      const [
+        [{ amount_to_pay, ore_rounding_amount }],
+        [{ payment_reference, payment_reference_type }],
+        [{ reminder_level, reminder_sent_at, reminder_count }],
+      ] = await Promise.all([
+        withAmountToPay(supabase, companyId, [invoice as unknown as AmountToPayRow]),
+        withPaymentReference(supabase, companyId, [invoice as unknown as PaymentReferenceRow]),
+        withInvoiceReminders(supabase, companyId, [{ id: invoice.id, status: invoice.status }]),
       ])
 
       return {
@@ -24055,7 +24062,7 @@ export const tools: McpTool[] = [
           `period_type: the company declares moms ${momsPeriod} (its moms_period), so a ${periodType} period is none of its declaration periods. ` +
             "Skatteverket knows a declaration by its last month alone and would take this one as the company's own period ending that month. " +
             `Stage the company's own period, period_type=${momsPeriod}. If Skatteverket has the company on another cadence, the user corrects ` +
-            'the setting first (gnubok_update_company_tax_profile, or Inställningar → Bokföring → Moms och skatt); a period from before a ' +
+            'the setting first (gnubok_update_company_tax_profile, or Inställningar → Bokföring och skatt → Moms och skatt); a period from before a ' +
             'change of cadence is filed by the user on the momsdeklaration page.',
           `Företaget redovisar moms ${MOMS_PERIOD_SV[momsPeriod]}. Skatteverket skulle ta emot deklarationen som företagets egen ` +
             'period som slutar samma månad. Välj företagets momsperiod, eller rätta momsperioden i inställningarna om Skatteverket har en annan.',

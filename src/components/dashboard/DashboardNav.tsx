@@ -40,6 +40,7 @@ import { menuAddress } from '@/lib/navigation/hem-address'
 import { isInvoicerPagePath, isInvoicerRole } from '@/lib/auth/invoicer-role'
 import { signOutAndNavigate } from '@/lib/auth/session-client'
 import { SettingsRail } from '@/components/settings/SettingsRail'
+import { readLastSettingsPath } from '@/lib/navigation/last-settings'
 import NewClientCompanyDialog from './NewClientCompanyDialog'
 import { AREA_SIDEBAR_ID, AreaSidebar, type AreaRow, type AreaRowGroup, type AreaSubRow } from './AreaSidebar'
 import { ShellRail, type RailEntry } from './ShellRail'
@@ -376,8 +377,16 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
     visibleAreas[0]
   const isActive = (href: string) => href === activeRowHref
 
-  // The invoicing-only role opens one settings page, its own account.
-  const settingsHref = cockpitMode ? '/settings/account?ctx=byra' : isInvoicerRole(role) ? '/settings/account' : '/settings'
+  // The settings page the person last had open, read after mount (the server
+  // markup cannot know it) and again on each page change, so the gear follows.
+  const [lastSettingsPath, setLastSettingsPath] = useState<string | null>(null)
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- browser storage, readable only after mount
+    setLastSettingsPath(readLastSettingsPath())
+  }, [pathname])
+  // The invoicing-only role opens one settings page, its own account. Everyone
+  // else gets the settings page they last had open (lib/navigation/last-settings.ts).
+  const settingsHref = cockpitMode ? '/settings/account?ctx=byra' : isInvoicerRole(role) ? '/settings/account' : (lastSettingsPath ?? '/settings')
   /** Where an area's rail button lands: its first row that can be opened. */
   const areaLanding = (area: NavV3Area): string | null => {
     if (area.id === 'settings') return settingsHref
@@ -802,7 +811,7 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
               {favoriteItems.length > 0 && (
                 <nav aria-label={tNav('v3_favorites')} className="mb-1.5">
                   <div className="flex items-center gap-3 mb-1.5 px-3">
-                    <span className="text-xs font-semibold text-muted-foreground">{tNav('v3_favorites')}</span>
+                    <span className="text-xs font-medium text-muted-foreground">{tNav('v3_favorites')}</span>
                     <div className="flex-1 h-px bg-border/30" />
                   </div>
                   <div className="space-y-0.5">
@@ -887,7 +896,7 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
               {visibleExtensionNavItems.length > 0 && (
                 <>
                   <div className="flex items-center gap-3 my-1.5 px-3">
-                    <span className="text-xs font-semibold text-muted-foreground">{tNav('group_extensions')}</span>
+                    <span className="text-xs font-medium text-muted-foreground">{tNav('group_extensions')}</span>
                     <div className="flex-1 h-px bg-border/30" />
                   </div>
                   <div className="space-y-0.5">
@@ -908,7 +917,7 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
 
               {/* Mitt konto divider */}
               <div className="flex items-center gap-3 my-1.5 px-3">
-                <span className="text-xs font-semibold text-muted-foreground">{tNav('mitt_konto')}</span>
+                <span className="text-xs font-medium text-muted-foreground">{tNav('mitt_konto')}</span>
                 <div className="flex-1 h-px bg-border/30" />
               </div>
 

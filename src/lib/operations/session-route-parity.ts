@@ -193,6 +193,8 @@ export const SESSION_ROUTE_PARITY: Record<string, ParityEntry> = {
   // The byrå's recurring tasks per client (#4152, the machine doors #4166): the writes per client
   // company; the week across the clients is GET /api/v1/byra/tasks and gnubok_list_byra_tasks.
   'PUT /api/byra/access/connections/:keyId/limits': uiOnly('what a connection may do is set by a person in the app, never by a connection'),
+  'POST /api/byra/test-client': uiOnly("the byrå's test client is made by an owner or admin in the app; its keys then reach it like any client"),
+  'DELETE /api/byra/test-client': uiOnly("the byrå's test client is removed by an owner or admin in the app"),
   'POST /api/byra/tasks/rules': covered([`POST ${V}/byra-tasks`, 'gnubok_create_byra_task'], 'one client per call; the dashboard takes several at once'),
   'PATCH /api/byra/tasks/rules/:id': covered([`PATCH ${V}/byra-tasks/:id`, 'gnubok_update_byra_task']),
   'DELETE /api/byra/tasks/rules/:id': covered([`DELETE ${V}/byra-tasks/:id`, 'gnubok_remove_byra_task']),
@@ -1000,6 +1002,7 @@ export const SESSION_ROUTE_PARITY: Record<string, ParityEntry> = {
   'POST /api/salary/runs/:id/approve': covered([`POST ${V}/salary-runs/:id/approve`, 'gnubok_approve_salary_run']),
   'POST /api/salary/runs/:id/unapprove': covered([`POST ${V}/salary-runs/:id/unapprove`, 'gnubok_unapprove_salary_run']),
   'POST /api/salary/runs/:id/paid': covered([`POST ${V}/salary-runs/:id/mark-paid`, 'gnubok_mark_salary_run_paid']),
+  'POST /api/salary/runs/:id/unmark-paid': gap('P2', 'take back Markera som betald (paid -> approved) while nothing of the run is booked or with the bank; the run menu only so far'),
   'POST /api/salary/runs/:id/book': covered([`POST ${V}/salary-runs/:id/book`, 'gnubok_book_salary_run']),
   'POST /api/salary/runs/:id/correct': covered([`POST ${V}/salary-runs/:id/correct`, 'gnubok_correct_salary_run']),
   'POST /api/salary/runs/:id/payment/pain001': covered(
@@ -1467,5 +1470,7 @@ export const SESSION_ROUTE_PARITY: Record<string, ParityEntry> = {
  * gap like setting the mark.
  * 182 -> 183: Avvisa förslaget for a supplier invoice suggested for a bank row,
  * a person's answer in the match dialog.
+ * 183 -> 184: Ångra betald on a salary run nothing has booked (paid back to
+ * approved), the run menu first; an agent's door needs a pending type of its own.
  */
-export const GAP_CEILING = 183
+export const GAP_CEILING = 184

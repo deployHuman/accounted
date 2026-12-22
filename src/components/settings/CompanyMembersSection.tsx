@@ -18,13 +18,14 @@ import { SettingsGroup, SettingsRowNote, SettingsSelect } from '@/components/set
 import { ROLE_TRIGGER_CLASS } from '@/components/settings/TeamPanel'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { SettingsTopBarPortal, useSettingsTopBarSlots } from '@/components/settings/SettingsTopBar'
-import { parseCompanyMembersPayload, type MembersProfileChoice } from '@/components/settings/members-payload'
+import { parseCompanyMembersPayload, type MembersByraReach, type MembersProfileChoice } from '@/components/settings/members-payload'
 import { PACKAGES } from '@/lib/modules/packages'
 import { PROFILES, isProfileId, latestProfile, packagesOffIn, type ProfileId } from '@/lib/modules/profiles'
 import { isInviteExpired } from '@/components/settings/invite-expiry'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
 import { GRANTABLE_COMPANY_ROLES } from '@/lib/company/member-roles'
-import { cn, formatDateLong } from '@/lib/utils'
+import { cn } from '@/lib/utils'
+import { useFormat } from '@/lib/hooks/use-format'
 import { ArrowPathIcon, EnvelopeIcon, PlusIcon, TrashIcon } from '@/components/icons'
 
 interface CompanyMemberItem {
@@ -67,6 +68,7 @@ interface ShareableInvite {
 export function CompanyMembersSection() {
   const t = useTranslations('settings_company')
   const locale = useLocale()
+  const { formatDateLong } = useFormat()
   const errorLocale = locale as ErrorLocale
   const { toast } = useToast()
   const { company, showsEmployees } = useCompany()
@@ -130,6 +132,8 @@ export function CompanyMembersSection() {
   // starts at what the server preselects (the stored profile, else the one
   // derived from the legal form, else Standard) and travels with the invite.
   const [profileChoice, setProfileChoice] = useState<MembersProfileChoice | null>(null)
+  // A byrå's client: how many of the byrå's own connections also reach the company.
+  const [byraReach, setByraReach] = useState<MembersByraReach | null>(null)
   const [inviteProfile, setInviteProfile] = useState<ProfileId | null>(null)
 
   const fetchMembers = useCallback(async () => {
@@ -170,6 +174,7 @@ export function CompanyMembersSection() {
       setInviteRequiresUpgrade(parsed.inviteRequiresUpgrade)
       setProfileChoice(parsed.profileChoice)
       setInviteProfile(parsed.profileChoice?.preselected ?? null)
+      setByraReach(parsed.byraReach)
     } catch {
       setMembers(null)
       setInvitations(null)
@@ -499,7 +504,7 @@ export function CompanyMembersSection() {
   const employeeLoginNote = showsEmployees && (
     <p className="text-xs leading-5 text-muted-foreground">
       {t('members_employee_login_note')}{' '}
-      <Link href="/salary/employees" className="underline underline-offset-2 hover:text-foreground">
+      <Link href="/salary/employees" className="underline underline-offset-[3px] hover:text-foreground">
         {t('members_employee_login_cta')}
       </Link>
     </p>
@@ -612,6 +617,23 @@ export function CompanyMembersSection() {
         </div>
       ))}
 
+      {/* Who else reaches the company: the byrå's own agents and keys, as a
+          count under the list (never names or keys), with the way to the
+          byrå's Åtkomst for its owners and admins. One quiet line. */}
+      {byraReach && (
+        <p className="px-1 pt-3 text-[13px] text-muted-foreground">
+          {t('members_byra_reach', { byra: byraReach.byraName, count: byraReach.count })}
+          {byraReach.accessHref && (
+            <>
+              {' '}
+              <Link href={byraReach.accessHref} className="underline underline-offset-[3px] hover:text-foreground">
+                {t('members_byra_reach_link')}
+              </Link>
+            </>
+          )}
+        </p>
+      )}
+
       {/* Shareable accept link from the latest invite: one sentence, not a
           banner. A send that failed or was skipped (no mail provider) is the
           page's single attn line; a sent or GoTrue-provisioned invite is a
@@ -628,7 +650,7 @@ export function CompanyMembersSection() {
                 <button
                   type="button"
                   onClick={() => void handleCopyInviteLink(shareInvite.url)}
-                  className="underline underline-offset-2 hover:text-foreground"
+                  className="underline underline-offset-[3px] hover:text-foreground"
                 >
                   {t('members_invite_link_copy_action')}
                 </button>
@@ -654,7 +676,7 @@ export function CompanyMembersSection() {
             {t('members_invite_upgrade')}{' '}
             <Link
               href="/settings/billing"
-              className="underline underline-offset-2 hover:text-foreground"
+              className="underline underline-offset-[3px] hover:text-foreground"
             >
               {t('members_invite_upgrade_cta')}
             </Link>

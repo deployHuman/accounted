@@ -10,7 +10,7 @@ import { DestructiveConfirmDialog, useDestructiveConfirm } from '@/components/ui
 import AccountCombobox from '@/components/bookkeeping/AccountCombobox'
 import { SettingsLoadingSkeleton } from '@/components/settings/SettingsLoadingSkeleton'
 import {
-  SettingsBackLink,
+  KallorBackLink,
   SettingsGroup,
   SettingsInput,
   SettingsRow,
@@ -155,8 +155,7 @@ export function PosSalesSettingsContent() {
         const res = await fetch(`/api/pos-sales/connections/${connection.id}/disconnect`, { method: 'POST' })
         const json = await res.json()
         if (!res.ok || json.error) {
-          toast({ title: t('disconnect_failed'), description: getErrorMessage(json, { statusCode: res.status, locale: errorLocale }), variant: 'destructive' })
-          throw new Error('disconnect failed')
+          return `${t('disconnect_failed')}: ${getErrorMessage(json, { statusCode: res.status, locale: errorLocale })}`
         }
         void load()
       },
@@ -165,7 +164,7 @@ export function PosSalesSettingsContent() {
 
   return (
     <div>
-      <SettingsBackLink href="/settings/connections" label={tNav('connections')} />
+      <KallorBackLink />
       <SettingsSectionHeader title={tNav('pos')} intro={tIntro('pos')} />
 
       {connectionsError && connections !== null && (

@@ -9,7 +9,7 @@ import { useTranslations, useLocale } from 'next-intl'
 import { Button } from '@/components/ui/button'
 import { FLOATING_BULK_BAR_CLASS } from '@/components/ui/floating-bulk-bar'
 import { PAGE_BOTTOM_BAR_PROPS } from '@/components/ui/fab-clearance'
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogVeil, useDashShellInert } from '@/components/ui/dialog'
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogVeil, useDashShellInert, DialogFooter } from '@/components/ui/dialog'
 import { useToast } from '@/components/ui/use-toast'
 import { ToastAction } from '@/components/ui/toast'
 import { DestructiveConfirmDialog, useDestructiveConfirm } from '@/components/ui/destructive-confirm-dialog'
@@ -3480,8 +3480,11 @@ export default function TransactionsPage() {
             const rows = inboxItems.flatMap((item) => (item.source === 'bank' && !exitingIds.has(item.data.id) ? [item.data] : []))
             // One set, one kind: a day's fees and payouts are never one samlingsverifikat. The kind is
             // the row's proposal as the chip and Bokför read it (rowProposalFor, the one resolver).
-            const kinds = new Map(rows.map((row) => [row.id, rowProposalFor(row)?.template_id ?? null]))
-            return nextBookingDay(rows, (row) => kinds.get(row.id) ?? null)
+            const proposals = new Map(rows.map((row) => [row.id, rowProposalFor(row) ?? null]))
+            const day = nextBookingDay(rows, (row) => proposals.get(row.id)?.template_id ?? null)
+            // The button names what the set is booked as, as its rows' chips do ("Stripe-avgifter"): a
+            // direction word read as Stripe's payouts where the rows were its fees.
+            return day ? { ...day, kindName: proposals.get(day.ids[0] ?? '')?.name_sv ?? null } : null
           })()
         : null,
     // rowProposalFor follows the review's choices and the suggestions, which it reads.
@@ -4876,10 +4879,12 @@ export default function TransactionsPage() {
           action={
             nextDay && canWrite
               ? {
-                  label: t(nextDay.direction === 'in' ? 'book_per_day_select_in' : 'book_per_day_select_out', {
-                    date: formatDate(nextDay.date),
-                    count: nextDay.ids.length,
-                  }),
+                  label: nextDay.kindName
+                    ? t('book_per_day_select_kind', { date: formatDate(nextDay.date), count: nextDay.ids.length, kind: nextDay.kindName })
+                    : t(nextDay.direction === 'in' ? 'book_per_day_select_in' : 'book_per_day_select_out', {
+                        date: formatDate(nextDay.date),
+                        count: nextDay.ids.length,
+                      }),
                   onClick: () => bankSelection.selectOnly(nextDay.ids),
                 }
               : undefined
@@ -5711,7 +5716,7 @@ export default function TransactionsPage() {
           <div className="space-y-4">
             <p className="text-sm text-muted-foreground">
               Det finns en obetald kundfaktura med samma belopp från samma kund. Matcha mot fakturan
-              istället för att bokföra direkt mot kundfordringskontot, annars skapas en dubblerad
+              i stället för att bokföra direkt mot kundfordringskontot, annars skapas en dubblerad
               verifikation som måste stornas (BFL 5 kap 5 §).
             </p>
             <div className="space-y-2 rounded-lg p-3 bg-control shadow-raised">
@@ -5739,8 +5744,8 @@ export default function TransactionsPage() {
                 </div>
               ))}
             </div>
-            <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
-              <Button variant="outline" onClick={() => setCiMatchSuggestion(null)}>
+            <DialogFooter>
+              <Button variant="ghost" onClick={() => setCiMatchSuggestion(null)}>
                 Avbryt
               </Button>
               <Button
@@ -5754,7 +5759,7 @@ export default function TransactionsPage() {
               >
                 Bokför på kundfordringar ändå
               </Button>
-            </div>
+            </DialogFooter>
           </div>
         </DialogContent>
       </Dialog>}

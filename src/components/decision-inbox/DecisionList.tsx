@@ -38,6 +38,7 @@ import { cn, formatCurrency, formatDate } from '@/lib/utils'
 import { useMatchWhat } from './match-words'
 import { rowFace, sharedAsk, type RowAsk, type RowFaceSources } from './row-face'
 import { SkatteverketMark } from './SkatteverketMark'
+import { HelpPopover } from '@/components/ui/help-popover'
 
 /** Each group's verb has its icon: beside the heading, and in the mark of a row that names nobody. */
 const GROUP_ICON: Record<NextStepPlace, AppIcon> = {
@@ -60,6 +61,13 @@ const GROUP_ICON: Record<NextStepPlace, AppIcon> = {
 /** The source picker's first choice: every row, whatever way it came in. */
 const ALL_SOURCES = '__all__'
 
+/**
+ * The groups whose line over the rows says what the rows do not: press Klar
+ * (Hantera), nothing to do yet (På väg). The others named the group again or
+ * said what every row already says; they are behind the "?".
+ */
+const LEAD_KEPT: ReadonlySet<NextStepPlace> = new Set<NextStepPlace>(['hantera', 'pa_vag'])
+
 /** No fold unfolded. */
 const NONE_UNFOLDED: ReadonlySet<string> = new Set()
 
@@ -70,6 +78,26 @@ const ROW_LINE_CLASS = cn(
 
 /** The row's frame: the hairline under it and the hover over all of it, the selection box's column included. */
 const ROW_FRAME_CLASS = 'group flex items-center border-b-hairline transition-colors duration-150 hover:bg-secondary/35'
+
+/**
+ * A row's name and what it asks. Where the list is wide the ask follows the
+ * name on its line ("Vercel Inc. · Vem betalade?"); where it is narrow (a
+ * phone, or a tablet with the menu beside the list) it takes a line of its
+ * own under the name, so neither is cut to a word.
+ */
+function RowName({ title, ask, quiet }: { title: string; ask: string | null; quiet: boolean }) {
+  return (
+    <span data-ph-mask="" className={cn('min-w-0 flex-1 @xl:truncate', quiet ? 'text-muted-foreground' : 'text-strong')}>
+      <span className="block truncate @xl:inline">{title}</span>
+      {ask && (
+        <span className="block truncate text-xs text-muted-foreground @xl:inline @xl:text-[13px]">
+          <span className="hidden @xl:inline">{' · '}</span>
+          {ask}
+        </span>
+      )}
+    </span>
+  )
+}
 
 /** The id a row's element carries, so the keys can bring it into view. */
 export function rowElementId(key: string): string {
@@ -104,6 +132,8 @@ function useAskText(): (ask: RowAsk) => string {
         return ask.text
       case 'document':
         return ask.paidOn ? tInkorg('q_already_paid_on', { date: shortDate(ask.paidOn, locale) }) : tInkorg(`q_${ask.question}`)
+      case 'other_company':
+        return tInkorg('q_other_company')
       case 'match':
         return t('match_to', { what: matchWhat(ask.suggestion) })
       case 'link_paid':
@@ -164,7 +194,6 @@ export function DecisionList({
   mailProvider = null,
   selection,
   selectable,
-  help,
   notices,
   stepLine,
   stepLeads = false,
@@ -198,8 +227,6 @@ export function DecisionList({
   selection?: BulkSelection
   /** The inbox items that may be picked for removing several at once. */
   selectable?: ReadonlySet<string>
-  /** The page's help, beside its heading. */
-  help?: ReactNode
   /** The page's news, under its heading and over the list. */
   notices?: ReactNode
   /** The next step the shown group offers (InkorgStepLine), under its lead line. */
@@ -231,11 +258,6 @@ export function DecisionList({
     return { row, face, ask: face.ask ? askText(face.ask) : null }
   })
   const shared = sharedAsk(faces.map((entry) => entry.ask))
-  // The selection box's column: shown while any row of the tab can be picked.
-  const selectColumn = Boolean(selection) && faces.some(({ row }) => {
-    const id = removableItemId(row)
-    return id !== null && (selectable?.has(id) ?? false)
-  })
   // The first row that opens: a fold's first row when the list starts with folds.
   const first = openableKeys(faces.map((entry) => entry.row), new Set(faces.map((entry) => entry.row.key)))[0] ?? null
 
@@ -249,28 +271,26 @@ export function DecisionList({
     return (
       <li key={row.key} className={cn(ROW_FRAME_CLASS, picked && 'bg-secondary/35', inFold && 'pl-6')}>
         {/* The lists' selection checkbox, in a column of its own beside the row's button and never
-            inside it, so a press on the box never opens the row. Every row of a tab that has one
-            keeps the column, so the dates stay in line. */}
-        {selectColumn && (
-          // From a tablet up: a touch screen has no hover to show the box, so no room is kept for it.
-          <span className="hidden w-6 shrink-0 items-center justify-end md:flex">
-            {pickable && selection && (
-              <RowSelectCheckbox
-                checked={picked}
-                revealed={selection.selectedIds.size > 0}
-                onClick={(event) => {
-                  shiftHeld.current = event.shiftKey
-                }}
-                onCheckedChange={() => selection.toggle(pickable, shiftHeld.current)}
-                aria-label={tInkorg('bulk_select_row', { name: title })}
-              />
-            )}
-          </span>
-        )}
+            inside it, so a press on the box never opens the row. Every row of every group keeps the
+            column, also where nothing can be picked, so the dates stay in line from group to group.
+            From a tablet up: a touch screen has no hover to show the box, so no room is kept for it. */}
+        <span className="hidden w-6 shrink-0 items-center justify-end md:flex">
+          {pickable && selection && (
+            <RowSelectCheckbox
+              checked={picked}
+              revealed={selection.selectedIds.size > 0}
+              onClick={(event) => {
+                shiftHeld.current = event.shiftKey
+              }}
+              onCheckedChange={() => selection.toggle(pickable, shiftHeld.current)}
+              aria-label={tInkorg('bulk_select_row', { name: title })}
+            />
+          )}
+        </span>
         <button type="button" id={rowElementId(row.key)} data-inbox-row={row.key} onClick={() => onOpen(row.key)} className={ROW_LINE_CLASS}>
           <span
             className={cn(
-              'date-figures hidden w-[5.5rem] shrink-0 whitespace-nowrap text-xs sm:block',
+              'date-figures hidden w-[5.5rem] shrink-0 whitespace-nowrap text-xs @xl:block',
               row.overdue ? 'text-destructive' : 'text-muted-foreground',
             )}
           >
@@ -285,10 +305,7 @@ export function DecisionList({
               <Verb aria-hidden="true" className="h-3 w-3 text-muted-foreground" />
             </GlyphMark>
           )}
-          <span data-ph-mask="" className={cn('min-w-0 flex-1 truncate', quiet ? 'text-muted-foreground' : 'text-strong')}>
-            {title}
-            {ask && ask !== shared && <span className="hidden text-muted-foreground sm:inline">{` · ${ask}`}</span>}
-          </span>
+          <RowName title={title} ask={ask && ask !== shared ? ask : null} quiet={quiet} />
           {/* The one exception a row shows: late with money left. */}
           {row.overdue && (
             <Badge variant={OVERDUE_CHIP} className="shrink-0">
@@ -335,7 +352,7 @@ export function DecisionList({
     return (
       <Fragment key={row.key}>
         <li className={ROW_FRAME_CLASS}>
-          {selectColumn && <span className="hidden w-6 shrink-0 md:flex" />}
+          <span className="hidden w-6 shrink-0 md:flex" />
           <button
             type="button"
             id={rowElementId(row.key)}
@@ -343,7 +360,7 @@ export function DecisionList({
             onClick={() => onToggleFold?.(row.key)}
             className={ROW_LINE_CLASS}
           >
-            <span className="date-figures hidden w-[5.5rem] shrink-0 whitespace-nowrap text-xs text-muted-foreground sm:block">
+            <span className="date-figures hidden w-[5.5rem] shrink-0 whitespace-nowrap text-xs text-muted-foreground @xl:block">
               {row.date ? formatDate(row.date) : null}
             </span>
             {fold.kind === 'previous' ? (
@@ -353,10 +370,7 @@ export function DecisionList({
             ) : (
               <BrandMark name={face.counterpart?.name ?? title} variant="mark" size={22} logoUrl={face.counterpart?.logoUrl ?? null} />
             )}
-            <span data-ph-mask="" className="min-w-0 flex-1 truncate text-strong">
-              {title}
-              {ask && <span className="text-muted-foreground">{` · ${ask}`}</span>}
-            </span>
+            <RowName title={title} ask={ask} quiet={false} />
             <ChevronDownIcon aria-hidden="true" className={cn('h-4 w-4 shrink-0 text-muted-foreground transition-transform duration-150', open && 'rotate-180')} />
           </button>
           {action &&
@@ -424,7 +438,14 @@ export function DecisionList({
             </span>
           </>
         }
-        help={help}
+        help={
+          // What the group is, behind the "?" beside its name, before what the Inkorg is: the line
+          // under the heading that only said the group's name again left the page.
+          <HelpPopover>
+            <p>{tGroups(`lead_${shown}`)}</p>
+            <p className="mt-2">{t('help')}</p>
+          </HelpPopover>
+        }
         action={
           <>
             {/* Inkommande's door views, a filter over every group: the rows that came in one way. */}
@@ -456,12 +477,17 @@ export function DecisionList({
       {notices}
       <div className={cn(LIST_BLEED_CLASS, 'min-w-0')}>
         {placePicker('mx-2 mb-3 md:hidden')}
-        <p className="px-2 pb-3 text-[13px] text-muted-foreground">
-          {shared && <span className="font-medium text-strong">{`${shared} `}</span>}
-          {tGroups(`lead_${shown}`)}
-        </p>
+        {/* One line over the rows, only where it says something they do not: the question every row
+            asks, said once, and what to do in Hantera and På väg. */}
+        {(shared || LEAD_KEPT.has(shown)) && (
+          <p className="px-2 pb-3 text-[13px] text-muted-foreground">
+            {shared && <span className="font-medium text-strong">{LEAD_KEPT.has(shown) ? `${shared} ` : shared}</span>}
+            {LEAD_KEPT.has(shown) && tGroups(`lead_${shown}`)}
+          </p>
+        )}
         {stepLine}
-        <ul className="stagger-enter border-t-hairline">{faces.map((entry) => renderRow(entry))}</ul>
+        {/* A container: a row lays itself out by the list's width, which beside the menu on a tablet is a phone's. */}
+        <ul className="stagger-enter @container border-t-hairline">{faces.map((entry) => renderRow(entry))}</ul>
         {shown === 'godkann' && proposalCount > proposalsRead && (
           <p className="px-2 py-3">
             <Link href="/pending" className={QUIET_LINK_CLASS}>

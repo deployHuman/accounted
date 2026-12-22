@@ -18,6 +18,7 @@ import {
 import { ReportExportMenu } from '@/components/reports/ReportExportMenu'
 import { Ink2ConfirmedFigures } from '@/components/reports/Ink2ConfirmedFigures'
 import { Ink2ShareSales } from '@/components/reports/Ink2ShareSales'
+import { Ink2UnmappedAccounts } from '@/components/reports/Ink2UnmappedAccounts'
 import {
   ink2PensionTaxRows,
   ink2ResultRows,
@@ -172,6 +173,13 @@ export function INK2DeclarationView({
       {/* Warnings */}
       <DeclarationWarnings warnings={data.warnings} companyInfo={data.companyInfo} />
 
+      {/* An account no INK2R field takes stops the file; its field is chosen here. */}
+      <Ink2UnmappedAccounts
+        accounts={data.unmappedAccounts ?? []}
+        edition={data.fieldTableEdition}
+        onSaved={() => setRetryKey((key) => key + 1)}
+      />
+
       {/* What Skatteverket has registered for the year (Inkomstdeklaration
           2-4 API): nothing renders while that API is off here. */}
       <IncomeTaxSkatteverketStatus periodId={periodId} refreshKey={retryKey} unsaved={figuresUnsaved || salesUnsaved} />
@@ -202,7 +210,7 @@ export function INK2DeclarationView({
               ))}
             </TableBody>
             <tfoot>
-              <tr className="border-t font-medium">
+              <tr className="border-t-total font-medium">
                 <td className="py-2">Summa tillgångar</td>
                 <td className="py-2 text-right tabular-nums">
                   {formatWholeKronor(data.totals.totalAssets)}
@@ -239,7 +247,7 @@ export function INK2DeclarationView({
               ))}
             </TableBody>
             <tfoot>
-              <tr className="border-t font-medium">
+              <tr className="border-t-total font-medium">
                 <td className="py-2">Summa eget kapital och skulder</td>
                 <td className="py-2 text-right tabular-nums">
                   {formatWholeKronor(data.totals.totalEquityLiabilities)}
@@ -276,7 +284,7 @@ export function INK2DeclarationView({
               ))}
             </TableBody>
             <tfoot>
-              <tr className="border-t font-medium">
+              <tr className="border-t-total font-medium">
                 <td className="py-2">Rörelseresultat</td>
                 <td
                   className={`py-2 text-right tabular-nums ${
@@ -286,7 +294,7 @@ export function INK2DeclarationView({
                   {formatWholeKronor(data.totals.operatingResult)}
                 </td>
               </tr>
-              <tr className="border-t font-medium">
+              <tr className="border-t-total font-medium">
                 <td className="py-2">Årets resultat</td>
                 <td
                   className={`py-2 text-right tabular-nums ${
@@ -394,7 +402,7 @@ export function INK2DeclarationView({
               {/* 1.1 is the 4.15 överskott; 1.2 the 4.16 underskott plus 4.14c,
                   so a year with a koncernbidragsspärr can have both. */}
               {ink2ResultRows(data.ink2).map((row) => (
-                <tr key={row.field} className="border-t font-medium">
+                <tr key={row.field} className="border-t-total font-medium">
                   <td className="py-2">{row.label}</td>
                   <td className={`py-2 text-right tabular-nums ${row.field === '7104' ? 'text-success' : 'text-destructive'}`}>
                     {formatWholeKronor(row.amount)}

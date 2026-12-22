@@ -2,8 +2,9 @@
 
 import { ACCOUNT_NUMBER_RE } from '@/lib/invariants'
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import Link from 'next/link'
 import { useTranslations } from 'next-intl'
-import { PlusIcon, SpinnerIcon } from '@/components/icons'
+import { PlusIcon } from '@/components/icons'
 import { Button } from '@/components/ui/button'
 import { BankNameCombobox } from '@/components/settings/BankNameCombobox'
 import {
@@ -16,6 +17,7 @@ import {
   SettingsSelect,
 } from '@/components/settings/SettingsRows'
 import { AttnLine } from '@/components/ui/attn-line'
+import { QUIET_LINK_CLASS } from '@/components/ui/dry-table'
 import { LoadError } from '@/components/ui/empty-state'
 import { useToast } from '@/components/ui/use-toast'
 import { useCompany } from '@/contexts/CompanyContext'
@@ -47,7 +49,9 @@ import {
   type PrintedNumberOfOtherAccount,
 } from '@/lib/cash-accounts/invoice-payee-rules'
 import { ENABLED_EXTENSION_IDS } from '@/lib/extensions/_generated/enabled-extensions'
+import { BANK_ACCOUNTS_HOME_HREF } from '@/lib/cash-accounts/home'
 import { foreignInvoicePayeeCandidates } from '@/lib/cash-accounts/invoice-payee-rules'
+import { SettingsListSkeleton } from '@/components/settings/SettingsLoadingSkeleton'
 import type {
   CashAccount,
   CashAccountPayeeFields,
@@ -142,7 +146,12 @@ function payeeBody(form: PayeeForm): Record<string, string | null> {
  * Swish; per currency one of them is the default an invoice prints, and the
  * invoice editor lets the user pick another. Backed by cash_accounts and
  * invoice_payee_defaults (migration 20260903150000); the legacy per-currency
- * map on company_settings is mirrored from here by a trigger.
+ * map on company_settings is mirrored from here by a trigger. The account
+ * itself (its name, ledger account, primary, on/off, removal) changes under
+ * Pengar → Konton och saldo (BANK_ACCOUNTS_HOME_HREF), linked from here;
+ * this group edits what each account prints, whether it shows on invoices
+ * and the default per currency, and keeps adding an account for invoices
+ * with what it prints.
  */
 export function InvoicePaymentAccountsSettings({
   settings,
@@ -150,6 +159,7 @@ export function InvoicePaymentAccountsSettings({
   onRead,
 }: InvoicePaymentAccountsSettingsProps) {
   const t = useTranslations('settings_invoice_payment_accounts')
+  const tAccounts = useTranslations('accounts_v2')
   const { toast } = useToast()
   const { role, company } = useCompany()
   const hasBankingExtension = ENABLED_EXTENSION_IDS.has('enable-banking')
@@ -372,10 +382,12 @@ export function InvoicePaymentAccountsSettings({
     }
     setIsSaving(true)
     try {
+      // The name is not sent: it changes in the account's home.
+      const { name: _name, ...payee } = payeeBody(form)
       const res = await fetch(`/api/cash-accounts/${editingAccount.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...payeeBody(form), invoice_payee: true }),
+        body: JSON.stringify({ ...payee, invoice_payee: true }),
       })
       const json = await res.json().catch(() => null)
       if (!res.ok) throw new Error(getUserErrorMessage(json, { context: 'settings', statusCode: res.status }))
@@ -608,7 +620,7 @@ export function InvoicePaymentAccountsSettings({
           key={g.number}
           type="button"
           onClick={() => updateField(type, value)}
-          className="text-xs text-muted-foreground underline underline-offset-2 transition-colors duration-150 hover:text-foreground"
+          className="text-xs text-muted-foreground underline underline-offset-[3px] transition-colors duration-150 hover:text-foreground"
         >
           {g.name ? t('giro_registered_pick_named', { value, name: g.name }) : t('giro_registered_pick', { value })}
         </button>
@@ -661,7 +673,7 @@ export function InvoicePaymentAccountsSettings({
             <button
               type="button"
               onClick={() => updateField('bankgiro', formatBankgiroNumber(snapshotBankgiro))}
-              className="text-xs text-muted-foreground underline underline-offset-2 transition-colors duration-150 hover:text-foreground"
+              className="text-xs text-muted-foreground underline underline-offset-[3px] transition-colors duration-150 hover:text-foreground"
             >
               {t('bankgiro_prefill', { value: formatBankgiroNumber(snapshotBankgiro) })}
             </button>
@@ -722,7 +734,7 @@ export function InvoicePaymentAccountsSettings({
             <button
               type="button"
               onClick={() => updateField('iban', bankIban)}
-              className="text-xs text-muted-foreground underline underline-offset-2 transition-colors duration-150 hover:text-foreground"
+              className="text-xs text-muted-foreground underline underline-offset-[3px] transition-colors duration-150 hover:text-foreground"
             >
               {t('iban_prefill', { value: formatIbanGroups(bankIban) })}
             </button>
@@ -760,9 +772,8 @@ export function InvoicePaymentAccountsSettings({
   return (
     <SettingsGroup label={t('heading')} help={t('description')}>
       {isLoading ? (
-        <div className="flex items-center gap-2 px-1 py-3 text-sm text-muted-foreground">
-          <SpinnerIcon className="h-4 w-4 animate-spin" aria-hidden="true" />
-          {t('loading')}
+        <div role="status" aria-label={t('loading')}>
+          <SettingsListSkeleton lineClassName="h-7" />
         </div>
       ) : loadError !== null ? (
         <LoadError title={t('load_failed')} description={loadError} onRetry={() => setLoadAttempt((n) => n + 1)} />
@@ -811,7 +822,7 @@ export function InvoicePaymentAccountsSettings({
                     <button
                       type="button"
                       onClick={() => (isEditing ? cancelEdit() : startEdit(account))}
-                      className="text-xs text-muted-foreground underline underline-offset-2 transition-colors duration-150 hover:text-foreground"
+                      className="text-xs text-muted-foreground underline underline-offset-[3px] transition-colors duration-150 hover:text-foreground"
                     >
                       {isEditing ? t('cancel') : t('edit')}
                     </button>
@@ -826,33 +837,24 @@ export function InvoicePaymentAccountsSettings({
                           <button
                             type="button"
                             onClick={() => startAdd({ newAccount: true })}
-                            className="underline underline-offset-2 transition-colors duration-150 hover:text-foreground"
+                            className="underline underline-offset-[3px] transition-colors duration-150 hover:text-foreground"
                           >
                             {t('add_other_account')}
                           </button>
                         </div>
                       )}
-                      <SettingsRow label={t('name_label')} htmlFor={`payee-${account.id}-name`} align="baseline">
-                        <SettingsInput
-                          id={`payee-${account.id}-name`}
-                          value={form.name}
-                          onChange={(event) => updateField('name', event.target.value)}
-                          className="max-w-64"
-                        />
-                        <SettingsRowNote>{account.currency} · {account.ledger_account}</SettingsRowNote>
-                      </SettingsRow>
                       {renderPayeeFields(account.currency, `payee-${account.id}`, account.iban ? account.iban.replace(/\s/g, '').toUpperCase() : null)}
                       <div className="flex items-center justify-between gap-2 px-1 py-3">
                         <button
                           type="button"
                           onClick={() => setVisibleOnInvoices(account, !account.invoice_payee)}
                           disabled={isSaving}
-                          className="text-xs text-muted-foreground underline underline-offset-2 transition-colors duration-150 hover:text-foreground disabled:opacity-50"
+                          className="text-xs text-muted-foreground underline underline-offset-[3px] transition-colors duration-150 hover:text-foreground disabled:opacity-50"
                         >
                           {account.invoice_payee ? t('hide_on_invoices') : t('show_on_invoices')}
                         </button>
                         <div className="flex gap-2">
-                          <Button type="button" variant="outline" onClick={cancelEdit} disabled={isSaving}>
+                          <Button type="button" variant="ghost" onClick={cancelEdit} disabled={isSaving}>
                             {t('cancel')}
                           </Button>
                           <Button type="button" onClick={saveEdit} disabled={isSaving}>
@@ -868,7 +870,11 @@ export function InvoicePaymentAccountsSettings({
           })}
 
           {!isAdding ? (
-            <div className="flex justify-end px-1 py-3">
+            <div className="flex items-center justify-between gap-3 px-1 py-3">
+              {/* Name, ledger account, primary and on/off: the account's one home. */}
+              <Link href={BANK_ACCOUNTS_HOME_HREF} className={QUIET_LINK_CLASS}>
+                {tAccounts('manage_link')}
+              </Link>
               <Button type="button" variant="outline" onClick={() => startAdd()} disabled={isSaving}>
                 <PlusIcon className="h-4 w-4" />
                 {t('add_account')}
@@ -911,7 +917,7 @@ export function InvoicePaymentAccountsSettings({
               </SettingsRow>
               {renderPayeeFields(newCurrency, 'payee-new')}
               <div className="flex justify-end gap-2 px-1 py-3">
-                <Button type="button" variant="outline" onClick={cancelEdit} disabled={isSaving}>
+                <Button type="button" variant="ghost" onClick={cancelEdit} disabled={isSaving}>
                   {t('cancel')}
                 </Button>
                 <Button type="button" onClick={saveNew} disabled={isSaving}>

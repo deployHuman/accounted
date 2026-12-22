@@ -75,7 +75,7 @@ import {
   applyVatTreatmentReviewAll,
   enrichChangedAccountMappingWithVat,
   enrichAccountMappingsWithVat,
-  vatReviewForRegistration,
+  vatReviewToAsk,
 } from '@/lib/import/account-vat-treatment'
 import {
   applySourceChartCsv,
@@ -91,8 +91,10 @@ import dynamic from 'next/dynamic'
 import { ImportDropZone, type ImportDropTarget } from '@/components/import/ImportDropZone'
 import { ImportRow, LogoChip } from '@/components/import/ImportRow'
 import { MIGRATION_PROVIDERS } from '@/lib/providers/catalog'
+import { WAYS_IN_HREF } from '@/lib/navigation/settings-sections'
 import { useViewerLock } from '@/components/ui/viewer-lock'
 import BankSyncStatusChip from '@/components/transactions/BankSyncStatusChip'
+import { useCameFrom } from '@/components/dashboard/use-came-from'
 
 const MigrationWizard = dynamic(
   () => import('@/components/extensions/general/ArcimMigrationWorkspace'),
@@ -935,7 +937,7 @@ function SIEImportWizard({
   )
   const leavesOutUnused = onlyUsedAccounts && unusedSourceAccounts.size > 0
   const effectiveMappings = useMemo(
-    () => vatReviewForRegistration(
+    () => vatReviewToAsk(
       leavesOutUnused ? mappings.filter((m) => !unusedSourceAccounts.has(m.sourceAccount)) : mappings,
       vatRegistered,
     ),
@@ -2129,6 +2131,8 @@ export default function ImportPage() {
   // The top bar says what the menu row says (design.md convention 2).
   const tNav = useTranslations('nav')
   const router = useRouter()
+  // Opened from Källor's tiles (?fran=kallor): Källor is the way back, not this page's own list of choices.
+  const cameFrom = useCameFrom()
 
   // Sync mode from URL search params (reacts to client-side navigation changes)
   useEffect(() => {
@@ -2184,6 +2188,10 @@ export default function ImportPage() {
   }, [router])
 
   const backToChoices = () => {
+    if (cameFrom) {
+      router.push(cameFrom.href)
+      return
+    }
     setMode(null)
     // Mode is client state (not URL-synced), so the deep-linked
     // preselect must be cleared here too or a re-entered migration
@@ -2347,11 +2355,11 @@ export default function ImportPage() {
               />
             )}
             {/* What arrives on its own (bank, Stripe, a webshop) is set up
-                under Kopplingar: one line where five rows used to be. */}
+                under Källor: one line where five rows used to be. */}
             <p className="pt-3 text-xs leading-5 text-muted-foreground">
               {t.rich('connections_pointer', {
                 link: (chunks) => (
-                  <Link href="/settings/connections" className="text-foreground underline underline-offset-[3px]">
+                  <Link href={WAYS_IN_HREF} className="text-foreground underline underline-offset-[3px]">
                     {chunks}
                   </Link>
                 ),
@@ -2385,7 +2393,7 @@ export default function ImportPage() {
       {mode !== null && !WIZARD_MODES.has(mode) && (
         <Button variant="ghost" size="toolbar" onClick={backToChoices}>
           <ArrowLeftIcon className="h-4 w-4" />
-          {t('back_to_choices')}
+          {cameFrom?.label ?? t('back_to_choices')}
         </Button>
       )}
 
