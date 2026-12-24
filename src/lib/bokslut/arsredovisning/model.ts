@@ -8,9 +8,9 @@ import {
 } from './build-data'
 import { cashFlowOmissionRule, resolveCashFlowOmission } from './cash-flow-omission'
 import { cashFlowPrinciples } from './cash-flow-content'
-import { cashFlowStatementRequirement, isEntityType, keepsShareRegister } from '@/lib/company/entity-type'
+import { cashFlowStatementRequirement, isEntityType, keepsShareRegister, supportsIxbrl } from '@/lib/company/entity-type'
 import { isReliableFrameworkSource } from '@/lib/company/accounting-framework'
-import type { K3BuildContext } from './build-data'
+import type { AnnualReportStatements, K3BuildContext } from './build-data'
 import {
   evaluateDisclosures,
   temporaryDifferenceSignals,
@@ -41,8 +41,6 @@ import {
 } from './compliance-types'
 import { buildIxbrlInput, type BuildIxbrlOptions } from '@/lib/bokslut/ixbrl/build-input'
 import { k3IxbrlEnabledFor } from '@/lib/bokslut/ixbrl/k3-release'
-import { resolveMedelantalAnstallda } from '@/lib/salary/medelantal'
-import { getMedelantalOverride } from './narrative-service'
 
 export interface BuildCanonicalAnnualReportOptions extends BuildIxbrlOptions {
   stage?: AnnualReportValidationStage
@@ -50,23 +48,16 @@ export interface BuildCanonicalAnnualReportOptions extends BuildIxbrlOptions {
   includeIxbrl?: boolean
 }
 
-interface EmployeeRow {
-  employment_start: string
-  employment_end: string | null
-  employment_degree: number
-}
-
 /**
  * Size metrics for the ÅRL 1:3 § and K2-relief thresholds. The employee
- * figure is the same one the note and the iXBRL fact disclose: a manual
- * override on arsredovisning_narratives for the period wins over the FTE
- * average, so the eligibility verdict and the document cannot disagree
- * about how many people the company employs.
+ * figure is the same one the note and the iXBRL fact disclose
+ * (medelantalOfYear), so the eligibility verdict and the document cannot
+ * disagree about how many people the company employs. A figure Accounted does
+ * not know is 0 here.
  */
 export function reportMetrics(
   report: Awaited<ReturnType<typeof buildArsredovisningData>>,
-  employees: EmployeeRow[],
-  previousMedelantalOverride: number | null = null,
+  medelantal: AnnualReportStatements['medelantal'],
 ): AnnualReportSizeMetrics {
   const currentOverview = report.forvaltningsberattelse.flerarsoversikt.find(
     (row) => row.year === report.fiscal_period.name,
@@ -78,23 +69,13 @@ export function reportMetrics(
     : null
   return {
     current: {
-      employees: resolveMedelantalAnstallda(
-        report.disclosures.medelantal_anstallda_override,
-        employees,
-        report.fiscal_period.period_start,
-        report.fiscal_period.period_end,
-      ),
+      employees: medelantal.current.figure ?? 0,
       balance_sheet_total: report.balansrakning.total_assets,
       net_revenue: currentOverview?.net_revenue ?? null,
     },
     previous: report.previous_period
       ? {
-          employees: resolveMedelantalAnstallda(
-            previousMedelantalOverride,
-            employees,
-            report.previous_period.period_start,
-            report.previous_period.period_end,
-          ),
+          employees: medelantal.previous?.figure ?? 0,
           balance_sheet_total: report.balansrakning.total_assets_previous,
           net_revenue: previousOverview?.net_revenue ?? null,
         }
@@ -231,20 +212,13 @@ export async function buildCanonicalAnnualReport(
   fiscalPeriodId: string,
   options: BuildCanonicalAnnualReportOptions = {},
 ): Promise<CanonicalAnnualReport> {
-  const [built, profile, signatures, employeesResult] = await Promise.all([
+  const [built, profile, signatures] = await Promise.all([
     buildArsredovisningReport(supabase, companyId, fiscalPeriodId),
     getAnnualReportProfile(supabase, companyId, fiscalPeriodId),
     listSignatureRequests(supabase, companyId, fiscalPeriodId),
-    supabase
-      .from('employees')
-      .select('employment_start, employment_end, employment_degree')
-      .eq('company_id', companyId),
   ])
 
   const report = built.data
-  if (employeesResult.error) {
-    throw new Error(`Failed to load annual report employee metrics: ${employeesResult.error.message}`)
-  }
   const activeSignatures = signatures.filter((signature) => signature.status !== 'declined')
   report.signatures = activeSignatures.map((signature) => ({
     role: signature.role,
@@ -252,25 +226,37 @@ export async function buildCanonicalAnnualReport(
     signed_at: signature.signed_at,
   }))
 
-  // The jämförelseår's manual figure lives on that period's narrative row;
-  // without it a SIE-migrated company with no employees rows would count
-  // as 0 last year and dodge the two-year ÅRL 1:3 § test.
   // The aktiebok against the share count the aktiekapital note prints, for a
   // form that keeps one (bolaget/reconcile.ts, the share register's check).
   const entityType = report.company.entity_type
-  const [previousMedelantalOverride, shareRegister] = await Promise.all([
-    report.previous_period ? getMedelantalOverride(supabase, companyId, report.previous_period.id) : null,
+  const shareRegister =
     isEntityType(entityType) && keepsShareRegister(entityType)
-      ? import('@/lib/bolaget/share-register').then(({ loadShareCapitalReconciliation }) =>
+      ? await import('@/lib/bolaget/share-register').then(({ loadShareCapitalReconciliation }) =>
           loadShareCapitalReconciliation(supabase, companyId),
         )
-      : null,
-  ])
-  const metrics = reportMetrics(
-    report,
-    (employeesResult.data ?? []) as EmployeeRow[],
-    previousMedelantalOverride,
-  )
+      : null
+  const { medelantal } = built.statements
+  const metrics = reportMetrics(report, medelantal)
+  // K3 gets its iXBRL input only while the K3 document is switched on for
+  // the company, and for a form it is built for
+  // (lib/bokslut/ixbrl/k3-release.ts); otherwise a K3 version freezes no
+  // iXBRL.
+  const ixbrlFramework = report.accounting_framework === 'k2' || k3IxbrlEnabledFor(entityType, companyId)
+  // The iXBRL note has last year's medelantal beside this year's. One that
+  // Accounted does not know is an empty cell there (build-input.ts): said
+  // here, while the figure can still be given before the lock.
+  const lastYear = report.previous_period
+  if (
+    lastYear &&
+    ixbrlFramework &&
+    isEntityType(entityType) &&
+    supportsIxbrl(entityType) &&
+    medelantal.previous?.figure === null
+  ) {
+    report.warnings.push(
+      `Medelantal anställda för räkenskapsåret ${lastYear.name} lämnas tomt i den digitala årsredovisningen: året har personalkostnader, men ingen anställd i Löner och inget angivet antal. Ange antalet under Medelantal anställda i årsredovisningen för ${lastYear.name}, eller lägg in årets anställda i Löner, om det ska stå med.`,
+    )
+  }
   const k3 = report.accounting_framework === 'k3' ? built.k3 ?? null : null
   const firstYear = k3
     ? k3FirstYearStatus({
@@ -322,12 +308,6 @@ export async function buildCanonicalAnnualReport(
   })
 
   let ixbrl = null
-  // K3 gets its iXBRL input only while the K3 document is switched on for
-  // the company, and for a form it is built for
-  // (lib/bokslut/ixbrl/k3-release.ts); otherwise a K3 version freezes no
-  // iXBRL.
-  const ixbrlFramework =
-    report.accounting_framework === 'k2' || k3IxbrlEnabledFor(report.company.entity_type, companyId)
   if (ixbrlFramework && options.includeIxbrl !== false) {
     ixbrl = await buildIxbrlInput(supabase, companyId, fiscalPeriodId, {
       undertecknare: options.undertecknare,

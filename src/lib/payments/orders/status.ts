@@ -7,7 +7,10 @@
  *
  * The database trigger enforce_payment_order_lifecycle() is the authority on
  * which moves are allowed; PAYMENT_ORDER_TRANSITIONS mirrors it so callers can
- * decide before writing, and a unit test pins the two lists together.
+ * decide before writing, and a unit test pins the two lists together. It asks
+ * for more on some moves: an order whose payment is signed is cancelled,
+ * rejected or failed only on the bank's answer, or on the word of a person who
+ * looked in the bank (resolve_payment_order; migration 20261223130500).
  */
 
 export const PAYMENT_ORDER_STATUSES = [
@@ -150,7 +153,8 @@ export function paymentOrderWaitsFor(order: { status: PaymentOrderStatus | strin
 /**
  * Signing statuses a finalised BankID leaves on its batch
  * (payment_order_batches.status): the person signed, and nothing in that
- * signing waits for them any more.
+ * signing waits for them any more. The lifecycle trigger holds a signing for
+ * finished on the same two.
  */
 export const SIGNING_FINISHED_BATCH_STATUSES: ReadonlySet<string> = new Set(['signed', 'awaiting_second_signer'])
 
@@ -195,6 +199,18 @@ export const EXECUTED_ORDER_SWEEP_DAYS = 14
  * as long as an executed order is swept for its debit (EXECUTED_ORDER_SWEEP_DAYS).
  */
 export const UNANSWERED_READ_STOP_DAYS = EXECUTED_ORDER_SWEEP_DAYS
+
+/**
+ * What an order belongs to, read with it for its status: its signing as
+ * `signing:payment_order_batches!fk_payment_orders_batch(status)`, or its
+ * invoice. PostgREST returns this many-to-one embed as one object; the
+ * generated client types it as an array, so both shapes are read the same.
+ */
+export type EmbeddedStatus = { status: string } | { status: string }[] | null
+
+export function embeddedStatusOf(embed: EmbeddedStatus | undefined): string | null {
+  return (Array.isArray(embed) ? embed[0] : embed)?.status ?? null
+}
 
 /**
  * The order's payment waits at the bank unsigned in a signing nobody is in
@@ -246,6 +262,24 @@ export function isKeptInStoppedSigning(
     Boolean(order.batch_id) &&
     batchStatus === 'failed'
   )
+}
+
+/**
+ * The order ended at the bank with what it was to pay still to pay: refused
+ * there, or cancelled there by the bank, or by a person before anyone had
+ * signed it (one in a stopped signing is cancelled before it can be made
+ * again). A person who cancels a signed payment has decided, and one cancelled
+ * before the bank had it was never on its way. A person's cancel that the bank
+ * confirms only later names nobody on the order, and reads as the bank's own.
+ */
+export function endedAtBank(order: {
+  status: PaymentOrderStatus | string
+  provider_payment_id: string | null
+  cancelled_by: string | null
+  signed_at: string | null
+}): boolean {
+  if (order.status !== 'cancelled') return order.status === 'rejected' || order.status === 'failed'
+  return order.provider_payment_id !== null && (!order.cancelled_by || !order.signed_at)
 }
 
 /**

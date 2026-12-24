@@ -52,6 +52,7 @@ import {
   UNSCOPED_TOOLS,
   argumentScopeFor,
   type ApiKeyMode,
+  type ApiKeyRefusalAnswer,
   type ApiKeyScope,
 } from '@/lib/auth/api-keys'
 import { checkRateLimit, type RateLimitResult } from '@/lib/auth/rate-limit-http'
@@ -112,7 +113,7 @@ import {
   type SaleFirstInvoice,
 } from '@/lib/invoices/sale-first'
 import { planRegistrationBeforeSettlement } from '@/lib/supplier-invoices/registration-first'
-import { multiplyDivideOre, ORE_ROUNDING_SETTLEMENT_MAX, roundOre, sumOre } from '@/lib/money'
+import { multiplyDivideOre, ORE_ROUNDING_SETTLEMENT_MAX, roundOre } from '@/lib/money'
 import { grossVat, netVat } from '@/lib/bookkeeping/gross-split'
 import { invoiceDueDate, todayIsoStockholm } from '@/lib/dates/iso'
 import { currentAppVersion } from '@/lib/reports/app-version'
@@ -146,6 +147,7 @@ import { ACCOUNT_NUMBER_RE } from '@/lib/invariants/account-number'
 import { hasSIEFileExtension, SIE_FILE_EXTENSIONS_EN } from '@/lib/import/sie-file-extensions'
 import { generateSlpLines, isSlpPensionAccount, SLP_CREDIT_ACCOUNT, SLP_DEBIT_ACCOUNT, SLP_RATE } from '@/lib/bookkeeping/slp-lines'
 import { invoiceMonthOnlyAccrualRows } from '@/lib/bookkeeping/accruals/compute'
+import { accrualPosted, accrualRemaining } from '@/lib/bookkeeping/accruals/remaining'
 import { accrualSuggestionForReading, accrualSummary, statedPeriodDefaults } from '@/lib/operations/stated-period-defaults'
 import { invoiceAmountOfRows } from '@/lib/bookkeeping/accruals/stated-period'
 import { foldSellerVatIntoCost, readVatRegistration, sellerVatAsCostNote, sellerVatIsCost } from '@/lib/bookkeeping/vat-registration'
@@ -669,12 +671,15 @@ import {
 import { decryptPersonnummer, maskEmployeeForResponse, maskPersonnummer } from '@/lib/salary/personnummer'
 import { daysOffPerYear } from '@/lib/salary/vacation-net-days'
 import { findEmployeesByNumber } from '@/lib/salary/employee-number'
+import { avgifterDeductionFields } from '@/lib/salary/avgifter-to-pay'
 import { effectiveRow, effectiveRunTotals, type EffectiveFiguresInput } from '@/lib/salary/effective-figures'
+import type { RegionalSupportRunRow } from '@/lib/salary/regional-support'
 import {
   negativeNetPayees,
   sportsAvgiftSentences,
   validateRunForApproval,
   type ApprovalRosterRow,
+  type ApprovalRun,
 } from '@/lib/salary/approve-run'
 import { paymentDateAheadRefusal } from '@/lib/salary/payout-date'
 import {
@@ -758,6 +763,7 @@ import { referenceReuseNotice } from '@/lib/supplier-invoices/reference-reuse-no
 import { stagedAdvisories } from '@/lib/pending-operations/staged-advisories'
 import { checkPeriodLock } from '@/lib/api/v1/check-period-lock'
 import { assertNoUnfinishedSieImport } from '@/lib/core/bookkeeping/sie-import-hold'
+import { assertUnderlagFetched } from '@/lib/bookkeeping/underlag-fetch-hold'
 import { validateYearEndReadiness, previewYearEndClosing } from '@/lib/core/bookkeeping/year-end-service'
 import { resultMismatchSentences } from '@/lib/core/bookkeeping/prior-result-guard'
 import { nextYearRefusal } from '@/lib/core/bookkeeping/next-year-lock'
@@ -780,6 +786,7 @@ import { voucherOwnerOrNull } from '@/lib/core/bookkeeping/voucher-owner'
 import { negatesOriginal } from '@/lib/core/bookkeeping/correction-shape'
 import { getSuggestedCategories, buildMerchantHistory, merchantHistoryFor, type SuggestedCategory } from '@/lib/transactions/category-suggestions'
 import { proposeForTransactions, proposeOwnTransfers } from '@/lib/transactions/propose'
+import { ownSkattekontoOcrFor } from '@/lib/bookkeeping/own-skattekonto-ocr'
 import { groupForAccount } from '@/lib/bookkeeping/template-groups'
 import { getDefaultAccountForCategory } from '@/lib/bookkeeping/category-mapping'
 import { isAutoLearnedMappingRule, mappingRulesBesideSwitchedOff, mappingRulesRead } from '@/lib/bookkeeping/mapping-engine'
@@ -895,6 +902,7 @@ import { createAffarTools } from './affar-tools'
 import { createFormationTools } from './formation-tools'
 import { createPurchaseCategoryTools } from './purchase-category-tools'
 import { createFeedTools } from './feed-tools'
+import { createByraTimeTools } from './byra-time-tools'
 import { OPEN_QUESTIONS_HOW, answerQuestionWithFact, briefingQuestion, createQuestionTools } from './question-tools'
 import { EMAIL_SUMMARY_TOOL_NAME, createEmailSummaryTool } from './email-summary-tool'
 import { createOperationTools, toolInputSchema, toolOutputSchema } from './operation-tools'
@@ -1512,12 +1520,32 @@ async function registeredOfficeCheck(company: { org_number: string; registered_o
 
 /**
  * gnubok_feedback's refusal of a report that would become a support case
- * while the call does not carry the person's yes. Both sentences and the next
- * step are the registry's.
+ * while the call does not carry the person's yes. The sentences and the next
+ * step are the registry's, except that the English one and the next step say
+ * more when user_approved is not in the call at all. The input is required,
+ * so a client that leaves it out most likely keeps the tools/list from before
+ * it existed (2026-12-13, STALE_TOOLS_LIST_NOTE) and cannot send it: it met
+ * this refusal again after the person's yes. That call is told the door that
+ * takes the yes (CARRIED_FOR_OLD_LISTS), with the company the report was for,
+ * and last what the person can do without this connection.
  */
-function feedbackNeedsUserApproval(): Error {
+function feedbackNeedsUserApproval(approval: unknown, companyId: string): Error {
   const code = 'FEEDBACK_NEEDS_USER_APPROVAL'
-  return codedRefusal(code, getErrorEntry(code)?.message_en ?? code)
+  if (approval !== undefined) return codedRefusal(code, getErrorEntry(code)?.message_en ?? code)
+  const throughBridge = { tool: 'gnubok_feedback', arguments: { context: '...', user_approved: true, company_id: companyId } }
+  return codedRefusal(
+    code,
+    'Not sent: the call has no user_approved, the person\'s yes to this report. It becomes a support case with Accounted in this company\'s name, and support answers by e-mail to the Accounted user this connection belongs to. ' +
+      'Ask the person first: quote the context and the suggestion you will send and say where the answer goes. Call again with user_approved=true only after they said yes. ' +
+      `If your client shows no user_approved on this tool, it kept an older copy of tools/list: after the yes, send the same report through gnubok_stage_tool(${JSON.stringify(throughBridge)}). ` +
+      'If your client shows no gnubok_stage_tool either, the person can send the text themselves from the support form in the app.',
+    {
+      description:
+        'Nothing was sent or saved. Quote the report to the person and ask whether to send it. On a yes, call gnubok_feedback again with user_approved=true, or through gnubok_stage_tool when your client does not show that input. On a no, send nothing.',
+      tool: 'gnubok_feedback',
+      args: { user_approved: true, company_id: companyId },
+    },
+  )
 }
 
 /**
@@ -4271,8 +4299,8 @@ async function resolveJournalEntryRef(
  * unstaged because enforce_period_lock_documents refuses the link there.
  * reopen_tool is the way back for that state: unlock a locked year, reopen a
  * year marked closed in the previous system (klarmarkerat); a year closed by
- * a year-end run here has none: only the company owner reopens it, in the
- * app, and no tool does.
+ * a year-end run here has none: only the company owner or an admin of the
+ * byrå that manages the company reopens it, in the app, and no tool does.
  */
 interface LockedLinkPeriod {
   fiscal_period_id: string
@@ -4346,7 +4374,7 @@ function lockedPeriodLinkError(total: number, periods: LockedLinkPeriod[], other
       ? 'is locked: unlock it with gnubok_unlock_period'
       : p.reopen_tool === 'gnubok_reopen_fiscal_period_external'
         ? 'is marked closed in the previous system: reopen it with gnubok_reopen_fiscal_period_external'
-        : 'was closed by a year-end run here: only the company owner can reopen it, in the app (Inställningar → Bokföring och skatt → Räkenskapsår), while its årsredovisning is not signed, adopted or filed'
+        : 'was closed by a year-end run here: only the company owner or an admin at the accounting firm can reopen it, in the app (Inställningar → Bokföring och skatt → Räkenskapsår), while its årsredovisning is not signed, adopted or filed'
     return `fiscal_year ${p.fiscal_year} (fiscal_period_id ${p.fiscal_period_id}, ${rows(p.row_count)}) ${state}.`
   })
   const reopenable = periods.filter((p) => p.reopen_tool !== null)
@@ -4362,7 +4390,7 @@ function lockedPeriodLinkError(total: number, periods: LockedLinkPeriod[], other
       description:
         'Reopen the year, stage the links again, then lock or klarmarkera it again: gnubok_reopen_fiscal_period_external ' +
         'for a year marked closed in the previous system, gnubok_unlock_period for a locked year that is not closed. ' +
-        'A year closed by a year-end run here is reopened only by the company owner in the app (Inställningar → Bokföring och skatt → ' +
+        'A year closed by a year-end run here is reopened only by the company owner or an admin at the accounting firm in the app (Inställningar → Bokföring och skatt → ' +
         'Räkenskapsår) while its årsredovisning is not signed, adopted or filed; there is no API or MCP door. A year that ' +
         'stays closed keeps the document archived unlinked.',
       ...(first ? { tool: first.reopen_tool } : {}),
@@ -4629,6 +4657,20 @@ export const DIRECT_BRIDGE_NOTES: ReadonlyMap<string, string> = new Map([
 ])
 
 /**
+ * The listed write gnubok_stage_tool carries all the same, because an input
+ * was added to it after clients had copied tools/list, and a client that keeps
+ * its copy cannot send that input to the tool itself. gnubok_feedback has
+ * required user_approved since 2026-12-13: a ChatGPT connection older than
+ * that was refused on every try, also after the person's yes. The tool itself
+ * still sends nothing without the yes, and nothing reaches the books.
+ *
+ * gnubok_stage_tool and never gnubok_call_tool: that one is annotated
+ * read-only and may be set to always allowed, and this sends a report to
+ * support. A copy of tools/list from 2026-09-21 or later has gnubok_stage_tool.
+ */
+const CARRIED_FOR_OLD_LISTS: ReadonlySet<string> = new Set(['gnubok_feedback'])
+
+/**
  * What the stage bridge carries: every staging tool, and the writes of
  * DIRECT_BRIDGE_NOTES. Approve and reject are not carried, as before: they
  * settle other people's proposals and keep their own listed name and client
@@ -4729,7 +4771,8 @@ function bridgeTargetName(args: Record<string, unknown>): string {
  *               envelope, so stage-then-approve can never both ride a bridge.
  *
  * Both refuse a write that commits directly and a listed write (it keeps its
- * own per-tool permission in the client).
+ * own per-tool permission in the client). The one exception, on stage_tool
+ * only, is CARRIED_FOR_OLD_LISTS.
  *
  * A refusal that sends the agent to a direct call first checks that the key
  * reaches the target: tools/list hides a tool whose scope the key lacks, so
@@ -4759,6 +4802,7 @@ function bridgeRefusalReason(
       ? null
       : `${requestedToolName} is read-only: invoke it through gnubok_call_tool, not gnubok_stage_tool.`
   }
+  if (bridge === 'stage_tool' && CARRIED_FOR_OLD_LISTS.has(target.name)) return null
   if (!ridesStageBridge(target)) {
     return directCall(
       `${requestedToolName} commits directly instead of staging a pending operation, so ${bridgeName} will not invoke it.`,
@@ -5301,6 +5345,10 @@ export const YEAR_END_BLOCKER_KIND: Record<YearEndBlockerCode, string> = {
   // way out, and the blocker carries the remediation with the tool.
   COMPANY_LOCK_DATE: 'company_lock_date',
   COMPANY_LOCK_DATE_CHECK_FAILED: 'company_lock_date',
+  // A period-state kind like sie_import_unfinished: the message names the
+  // previous program and how far its fetch has come, and it ends by itself.
+  UNDERLAG_FETCH_UNFINISHED: 'underlag_fetch_unfinished',
+  UNDERLAG_FETCH_CHECK_FAILED: 'underlag_fetch_unfinished',
 }
 
 /**
@@ -6162,7 +6210,18 @@ const KEY_SCOPE_TOOLS: ReadonlySet<string> = new Set([
   // transactions:read (withUploadBankMatch); they need transactions:write.
   'gnubok_upload_document',
   'gnubok_complete_document_upload',
+  // Makes a customer card for a client without one only for a key with
+  // customers:write.
+  'gnubok_invoice_byra_time',
+  // Names an unmatched underlag by its file name only for a key with
+  // documents:read.
+  'gnubok_connect_migration',
 ])
+
+/** May this call name documents by their file name? As mayNameBankRows for the in-app chat. */
+function mayNameDocuments(args: Record<string, unknown>): boolean {
+  return !Array.isArray(args.__keyScopes) || hasScope(args.__keyScopes as ApiKeyScope[], 'documents:read')
+}
 
 /** May this call name bank rows by date, amount and payee? The in-app chat passes no __keyScopes: it runs as the signed-in member. */
 function mayNameBankRows(args: Record<string, unknown>): boolean {
@@ -7358,6 +7417,12 @@ export const tools: McpTool[] = [
       return byraTaskWeekWire(data, ownerFilterOf(owner))
     },
   },
+
+  ...createByraTimeTools({
+    readOnly: ANNOTATIONS_READ_ONLY,
+    write: ANNOTATIONS_IDEMPOTENT_WRITE,
+    remove: ANNOTATIONS_DESTRUCTIVE_IDEMPOTENT_WRITE,
+  }),
 
   {
     name: 'gnubok_portfolio_readiness',
@@ -8555,13 +8620,13 @@ export const tools: McpTool[] = [
       // outputSchema, like gnubok_connect_skatteverket's can_file (tools/list
       // budget).
       const underlag = supportsUnderlagImport(provider)
-        ? await migrationUnderlagStatus(supabase, companyId, provider)
+        ? await migrationUnderlagStatus(supabase, companyId, provider, { nameFiles: mayNameDocuments(args) })
         : null
       // The import itself, as the import page shows it: the latest job's
       // state and its records per resource. Undeclared like underlag.
       const job = await migrationJobStatus(supabase, companyId, provider)
       const underlagStep = underlag
-        ? ` Underlag are a separate step on the same page, after the bookkeeping import: the user clicks "Hämta underlag" on the ${info.name} row${provider === 'fortnox' ? ' (a Fortnox connection made before file access was part of the first login asks for it once)' : ''}; files already there are skipped.${provider === 'visma' ? ' From Visma that step fetches the PDF of each customer invoice the import brought in, nothing else: other underlag the user uploads ("Ladda upp underlag").' : ''} underlag.status says where that step stands (not_fetched, incomplete, needs_reconnect or complete); call this tool again to check. underlag.failed_files names up to 100 of the files counted in failed (the verifikat or invoice, its date, journal_entry_id when known), so it can hold fewer than failed and is absent on a run stored before it named them; refused: true means ${info.name} will not hand that file out as PDF, so the user keeps a copy from ${info.name}.`
+        ? ` Underlag are a separate step on the same page, after the bookkeeping import: the user clicks "Hämta underlag" on the ${info.name} row${provider === 'fortnox' ? ' (a Fortnox connection made before file access was part of the first login asks for it once)' : ''}; files already there are skipped.${provider === 'visma' ? ' From Visma that step fetches the PDF of each customer invoice the import brought in, nothing else: other underlag the user uploads ("Ladda upp underlag").' : ''} underlag.status says where that step stands (not_fetched, expected (on their way, nothing counted yet), incomplete (still going), stopped (nobody carries it on: the user clicks "Hämta underlag" again, after seeing to the licence in ${info.name} when underlag.license_missing is true), needs_reconnect or complete); call this tool again to check. underlag.unmatched_files names up to 20 of the files counted in unmatched, which were NOT saved here: the verifikat or supplier invoice each sits on in ${info.name}, date or fiscal_year_start (verifikat numbers start over each year), file_name when known (only to a connection with documents:read), and reason: no_verifikat (that verifikat did not come here, for example because it is voided in ${info.name}), no_fiscal_year, only_reversed (it is reversed here), several_posted (several verifikat here come from that number in ${info.name}; they can be numbered otherwise here), date_mismatch or no_voucher_ref. A file another verifikat needs, the user downloads from ${info.name} and uploads here. underlag.failed_files names the files counted in failed, up to 100 refused and 100 others (the verifikat or invoice, its date, journal_entry_id when known), so it can hold fewer than failed and is absent on a run stored before it named them; refused: true means ${info.name} will not hand that customer invoice out as PDF. underlag.refused, absent on an older run, counts all of those: fetching again does not bring them, so the user saves the PDFs from ${info.name} or asks ${info.name} for them before cancelling it; underlag.refused_answers is what ${info.name} answered, which can say whom to ask there.`
         : ` ${info.name} underlag are not fetched: the user uploads them ("Ladda upp underlag").`
       return {
         provider,
@@ -9215,7 +9280,7 @@ export const tools: McpTool[] = [
       // without a suggestion, an upvote, every report where the relay is off)
       // is only logged and needs no yes.
       const relayed = agentFeedbackRecipient() !== null && isRelayWorthy(payload)
-      if (relayed && args.user_approved !== true) throw feedbackNeedsUserApproval()
+      if (relayed && args.user_approved !== true) throw feedbackNeedsUserApproval(args.user_approved, companyId)
 
       // "Fungerade det?" at the end of a community flow: a yes is the user's
       // upvote, saved like the one on the Agentinstruktioner page, before the
@@ -15558,8 +15623,9 @@ export const tools: McpTool[] = [
       const merchantHistory = buildMerchantHistory(historicalTxns ?? [])
 
       // Batch counterparty template matching
+      const ownOcr = await ownSkattekontoOcrFor(supabase, companyId, transactions as Transaction[])
       const counterpartyMatches = await findCounterpartyTemplatesBatch(
-        supabase, companyId, transactions as Transaction[]
+        supabase, companyId, transactions as Transaction[], ownOcr
       )
 
       // Generate suggestions per transaction
@@ -15583,6 +15649,7 @@ export const tools: McpTool[] = [
                 (tx as Transaction).merchant_name,
                 (tx as Transaction).original_description ?? (tx as Transaction).description,
               ),
+          ownOcr,
         )
 
         if (cpMatch) {
@@ -19388,7 +19455,7 @@ export const tools: McpTool[] = [
         through_date: { type: 'string', description: 'Inclusive YYYY-MM-DD the account is reconciled through (not in the future; not past the skattekonto snapshot).' },
         note: { type: 'string', description: 'Free text. Required with force.' },
         force: { type: 'boolean', description: 'Sign despite an unexplained difference or an unknown outside balance. Needs note.' },
-        external_balance: { type: 'number', description: 'Balance per underlag at the end of through_date, ledger sign (liabilities negative), judged against the booked balance. Manual accounts without a system specification, and bank accounts without a bank connection (the statement balance).' },
+        external_balance: { type: 'number', description: 'Balance per underlag at the end of through_date, ledger sign (liabilities negative), judged against the booked balance. Manual accounts without a system specification, and bank accounts without a bank connection kept in the currency of the books (the statement balance).' },
         ...STAGING_ARGS_PROPERTIES,
       },
       required: ['account_key', 'through_date'],
@@ -23437,20 +23504,25 @@ export const tools: McpTool[] = [
         .from('salary_run_employees')
         // The embed deliberately excludes personnummer_last4: the mask plus
         // last4 reconstructs the full personnummer (see maskEmployeeForResponse).
-        // f_skatt_status feeds the effective figures (an F-skatt row ignores
-        // an avgifter override); personnel_category is what an unbooked run
-        // books with.
+        // f_skatt_status is the employee card's, as it is today (the figures
+        // read the payslip's own, isFSkattPayslip); personnel_category is what
+        // an unbooked run books with.
         .select('*, employee:employees(first_name, last_name, personnummer, f_skatt_status, personnel_category)')
         .eq('salary_run_id', id)
       // Unread rows would answer a run with no employees and zero totals.
       if (employeesError) throw dbError(employeesError)
-      const rows = (employees || []) as Array<Record<string, unknown> & EffectiveFiguresInput>
+      const rows = (employees || []) as Array<Record<string, unknown> & EffectiveFiguresInput & RegionalSupportRunRow>
       // total_* and per-employee amounts are the stored (calculated) values;
       // `effective` applies the review-step overrides exactly as the booking,
       // the AGI and the bank file do. Read `effective` for what gets posted.
+      // The avgifter are before a FoU-avdrag or regionalt stöd, which are
+      // named beside them with what is left to pay.
       return {
         ...run,
-        effective_totals: effectiveRunTotals(rows),
+        effective_totals: {
+          ...effectiveRunTotals(rows),
+          ...avgifterDeductionFields(rows, run.calculation_params as Record<string, unknown> | null),
+        },
         employees: rows.map(e => ({
           ...e,
           // The row's own column is the booking's stamp and holds only its
@@ -23470,7 +23542,7 @@ export const tools: McpTool[] = [
     name: 'gnubok_get_salary_journal',
     keywords: ['lönejournal', 'lön', 'bokföringsunderlag lön'],
     title: 'Salary Journal (Lönejournal)',
-    description: 'Salary journal (lönejournal) for a year: per-employee per-month rows + yearly totals.',
+    description: 'Salary journal (lönejournal) for a year: per-employee per-month rows + yearly totals. Avgifter and cost are before FoU-avdrag and regionalt stöd, which avgifterDeductions sums.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -23760,13 +23832,13 @@ export const tools: McpTool[] = [
       const { data: roster, error: rosterError } = await supabase
         .from('salary_run_employees')
         .select(
-          'id, employee_id, calculation_breakdown, gross_salary, tax_withheld, tax_withheld_override, net_salary, avgifter_amount, avgifter_amount_override, avgifter_category, vacation_accrual, vacation_accrual_avgifter, employee:employees(first_name, last_name, clearing_number, bank_account_number, email, f_skatt_status)',
+          'id, employee_id, calculation_breakdown, gross_salary, tax_withheld, tax_withheld_override, net_salary, avgifter_amount, avgifter_amount_override, avgifter_basis, avgifter_basis_override, avgifter_rate, avgifter_category, removed_from_agi, vacation_accrual, vacation_accrual_avgifter, rd_month, rd_month_period, employee:employees(first_name, last_name, clearing_number, bank_account_number, email, f_skatt_status, rd_deduction)',
         )
         .eq('salary_run_id', id)
         .eq('company_id', companyId)
       if (rosterError) throw dbError(rosterError)
-      const rosterRows = (roster ?? []) as unknown as Array<EffectiveFiguresInput & ApprovalRosterRow>
-      const verdict = validateRunForApproval(rosterRows, run as { status: string; calculation_params?: unknown })
+      const rosterRows = (roster ?? []) as unknown as Array<EffectiveFiguresInput & ApprovalRosterRow & RegionalSupportRunRow>
+      const verdict = validateRunForApproval(rosterRows, run as ApprovalRun)
       // A negative net pay is refused here, before the person approves, and
       // not by an unbalanced verifikat after it: every status, as the
       // executor refuses it.
@@ -23848,6 +23920,7 @@ export const tools: McpTool[] = [
           total_gross: effective.total_gross,
           total_tax: effective.total_tax,
           total_avgifter: effective.total_avgifter,
+          ...avgifterDeductionFields(rosterRows, run.calculation_params as Record<string, unknown> | null),
           total_net: effective.total_net,
           overrides_applied: rosterRows.some((r) => {
             const eff = effectiveRow(r)
@@ -24478,18 +24551,18 @@ export const tools: McpTool[] = [
       let read = await supabase
         .from('employees')
         .select(
-          'id, first_name, last_name, personnummer, employee_number, employment_type, personnel_category, employment_start, employment_end, employment_degree, hours_per_week, workdays_per_week, salary_type, monthly_salary, hourly_rate, tax_table_number, tax_column, tax_municipality, is_sidoinkomst, f_skatt_status, f_skatt_verified_at, jamkning_percentage, jamkning_valid_from, jamkning_valid_to, extra_tax_amount, extra_tax_percentage, clearing_number, bank_account_number, vacation_rule, vacation_days_per_year, vacation_days_saved, semestertillagg_rate, vacation_pay_rate, vaxa_stod_eligible, vaxa_stod_start, vaxa_stod_end, email, phone, address_line1, postal_code, city, default_dimensions, is_active, fora_fok_id, fora_fok_start_date, workplace_street, workplace_city, workplace_several, arbetsstallenummer, regional_support, sports_compensation',
+          'id, first_name, last_name, personnummer, employee_number, employment_type, personnel_category, employment_start, employment_end, employment_degree, hours_per_week, workdays_per_week, salary_type, monthly_salary, hourly_rate, tax_table_number, tax_column, tax_municipality, is_sidoinkomst, f_skatt_status, f_skatt_verified_at, jamkning_percentage, jamkning_valid_from, jamkning_valid_to, extra_tax_amount, extra_tax_percentage, clearing_number, bank_account_number, vacation_rule, vacation_days_per_year, vacation_days_saved, semestertillagg_rate, vacation_pay_rate, vaxa_stod_eligible, vaxa_stod_start, vaxa_stod_end, email, phone, address_line1, postal_code, city, default_dimensions, is_active, fora_fok_id, fora_fok_start_date, workplace_street, workplace_city, workplace_several, arbetsstallenummer, regional_support, sports_compensation, rd_deduction',
         )
         .eq('id', employeeId)
         .eq('company_id', companyId)
         .maybeSingle()
-      // Before sports_compensation's migration (20261220180537, 42703): the
-      // employee without it, read as not ticked.
+      // Before rd_deduction's migration (20261223150507, 42703): the employee
+      // without it, read as not ticked.
       if ((read.error as { code?: string } | null)?.code === '42703') {
         read = await supabase
           .from('employees')
           .select(
-            'id, first_name, last_name, personnummer, employee_number, employment_type, personnel_category, employment_start, employment_end, employment_degree, hours_per_week, workdays_per_week, salary_type, monthly_salary, hourly_rate, tax_table_number, tax_column, tax_municipality, is_sidoinkomst, f_skatt_status, f_skatt_verified_at, jamkning_percentage, jamkning_valid_from, jamkning_valid_to, extra_tax_amount, extra_tax_percentage, clearing_number, bank_account_number, vacation_rule, vacation_days_per_year, vacation_days_saved, semestertillagg_rate, vacation_pay_rate, vaxa_stod_eligible, vaxa_stod_start, vaxa_stod_end, email, phone, address_line1, postal_code, city, default_dimensions, is_active, fora_fok_id, fora_fok_start_date, workplace_street, workplace_city, workplace_several, arbetsstallenummer, regional_support',
+            'id, first_name, last_name, personnummer, employee_number, employment_type, personnel_category, employment_start, employment_end, employment_degree, hours_per_week, workdays_per_week, salary_type, monthly_salary, hourly_rate, tax_table_number, tax_column, tax_municipality, is_sidoinkomst, f_skatt_status, f_skatt_verified_at, jamkning_percentage, jamkning_valid_from, jamkning_valid_to, extra_tax_amount, extra_tax_percentage, clearing_number, bank_account_number, vacation_rule, vacation_days_per_year, vacation_days_saved, semestertillagg_rate, vacation_pay_rate, vaxa_stod_eligible, vaxa_stod_start, vaxa_stod_end, email, phone, address_line1, postal_code, city, default_dimensions, is_active, fora_fok_id, fora_fok_start_date, workplace_street, workplace_city, workplace_several, arbetsstallenummer, regional_support, sports_compensation',
           )
           .eq('id', employeeId)
           .eq('company_id', companyId)
@@ -24523,6 +24596,8 @@ export const tools: McpTool[] = [
           arbetsstallenummer: e.arbetsstallenummer ?? null,
           // Counts in the regionalt stöd avdrag (lib/salary/regional-support.ts).
           regional_support: (e as { regional_support?: boolean }).regional_support ?? false,
+          // Every salary run asks about the month's FoU-avdrag (lib/salary/rd-month.ts).
+          rd_deduction: (e as { rd_deduction?: boolean }).rd_deduction ?? false,
         },
         pay: {
           salary_type: e.salary_type,
@@ -24616,7 +24691,7 @@ export const tools: McpTool[] = [
       const { data: sre, error } = await supabase
         .from('salary_run_employees')
         .select(
-          '*, employee:employees(first_name, last_name, personnummer, f_skatt_status), line_items:salary_line_items(id, item_type, description, quantity, unit_price, amount, is_taxable, is_avgift_basis, is_vacation_basis, is_gross_deduction, is_net_deduction, account_number, sort_order)',
+          '*, employee:employees(first_name, last_name, personnummer), line_items:salary_line_items(id, item_type, description, quantity, unit_price, amount, is_taxable, is_avgift_basis, is_vacation_basis, is_gross_deduction, is_net_deduction, account_number, sort_order)',
         )
         .eq('salary_run_id', salaryRunId)
         .eq('employee_id', employeeId)
@@ -25282,7 +25357,7 @@ export const tools: McpTool[] = [
         employment_end: { type: 'string' },
         employment_degree: { type: 'number', description: '1-100 (default 100)' },
         hours_per_week: { type: 'number', description: 'Default 40' },
-        workdays_per_week: { type: 'number', description: 'Default 5; sets vacation days off' },
+        workdays_per_week: { type: 'number', description: 'Default 5' },
         salary_type: { type: 'string', enum: ['monthly', 'hourly'] },
         monthly_salary: { type: 'number', description: 'Required unless salary_type is hourly, which needs hourly_rate' },
         hourly_rate: { type: 'number' },
@@ -25295,22 +25370,23 @@ export const tools: McpTool[] = [
         bank_account_number: { type: 'string' },
         vacation_rule: { type: 'string', enum: ['procentregeln', 'sammaloneregeln', 'semesterersattning', 'none'] },
         vacation_days_per_year: { type: 'number', description: 'Min 25 unless rule none; keep 25 on a short week' },
-        semestertillagg_rate: { type: 'number', description: 'Sammalöneregeln: of månadslön per paid day; default 0.0043' },
+        semestertillagg_rate: { type: 'number', description: 'Sammalöneregeln: of månadslön per paid day, default 0.0043' },
         vacation_pay_rate: { type: ['number', 'null'], description: 'CBA 0.12-0.30; sammalöneregeln: of variable pay; null = statutory' },
         email: { type: 'string' },
         phone: { type: 'string' },
         address_line1: { type: 'string' },
         postal_code: { type: 'string' },
         city: { type: 'string' },
-        vaxa_stod_eligible: { type: 'boolean', description: 'Never lowers avgifter: apply to Skatteverket for refund' },
+        vaxa_stod_eligible: { type: 'boolean', description: 'Refund, not lower avgifter' },
         vaxa_stod_start: { type: 'string' },
         vaxa_stod_end: { type: 'string' },
-        regional_support: { type: 'boolean', description: 'Works only at a fast driftställe in a stödområde' },
+        regional_support: { type: 'boolean', description: 'Works at a fast driftställe in a stödområde' },
+        rd_deduction: { type: 'boolean', description: 'Works with FoU' },
         sports_compensation: { type: 'boolean', description: 'Idrottsersättning, ideell förening: no tax or avgifter' },
         jamkning_percentage: { type: 'number', description: 'Requires both dates' },
         jamkning_valid_from: { type: 'string' },
         jamkning_valid_to: { type: 'string' },
-        extra_tax_amount: { type: 'integer', description: 'Requested extra tax, kr per run' },
+        extra_tax_amount: { type: 'integer', description: 'Extra tax, kr per run' },
         extra_tax_percentage: { type: 'number', description: 'Or total tax %: max(table tax, % of pay)' },
         default_dimensions: {
           type: 'object',
@@ -25381,6 +25457,7 @@ export const tools: McpTool[] = [
           tax_table_number: body.tax_table_number ?? null,
           tax_column: taxColumn.tax_column,
           ...(body.regional_support ? { regional_support: true } : {}),
+          ...(body.rd_deduction ? { rd_deduction: true } : {}),
           ...(body.sports_compensation ? { sports_compensation: true } : {}),
           bank_details_provided: !!(body.clearing_number && body.bank_account_number),
         },
@@ -25438,10 +25515,11 @@ export const tools: McpTool[] = [
         is_active: { type: 'boolean', description: 'false deactivates (row kept)' },
         // The refusal (EMPLOYEE_SAMMALONEREGELN_DEGREE_CHANGED) explains it.
         sammaloneregeln_kollektivavtal_confirmed: { type: 'boolean' },
-        vaxa_stod_eligible: { type: 'boolean', description: 'Never lowers avgifter' },
+        vaxa_stod_eligible: { type: 'boolean' },
         vaxa_stod_start: { type: ['string', 'null'] },
         vaxa_stod_end: { type: ['string', 'null'] },
         regional_support: { type: 'boolean' },
+        rd_deduction: { type: 'boolean' },
         sports_compensation: { type: 'boolean' },
         jamkning_percentage: { type: ['number', 'null'] },
         jamkning_valid_from: { type: ['string', 'null'] },
@@ -25897,7 +25975,7 @@ export const tools: McpTool[] = [
     name: 'gnubok_close_period',
     keywords: ['stäng period', 'periodstängning', 'månadsavslut', 'månadsbokslut'],
     title: 'Close Fiscal Period',
-    description: 'Stage period close (irreversible per BFL). Requires period locked + year-end closing entry posted. High-risk: always staged, never auto-committed.',
+    description: 'Stage period close (no tool reopens it). Requires period locked + year-end closing entry posted. High-risk: always staged, never auto-committed.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -25944,7 +26022,7 @@ export const tools: McpTool[] = [
         },
         actor,
         next: {
-          description: 'Closing is irreversible. Verify the balance sheet and income statement first.',
+          description: 'No tool reopens a closed year. Verify the balance sheet and income statement first.',
           tool: 'gnubok_get_balance_sheet',
           args: { fiscal_period_id: fiscalPeriodId },
         },
@@ -26026,6 +26104,9 @@ export const tools: McpTool[] = [
             `Bokför dem eller markera dem som privata eller ignorerade, och lås perioden därefter.`,
         )
       }
+
+      // The last of lockPeriod's refusals: refused here, not at approval.
+      await assertUnderlagFetched(supabase, companyId, period, 'lock')
 
       return stage({
         supabase,
@@ -27396,7 +27477,7 @@ export const tools: McpTool[] = [
       // The `kind` strings are this tool's public contract: never rename one.
       // A blocker with no mapped code falls back to the wording heuristic
       // (which also catches legacy English messages), then to 'other'.
-      const blockers = validation.blockers.map(({ code, message }) => ({
+      const blockers = validation.blockers.map(({ code, message, provider }) => ({
         kind: YEAR_END_BLOCKER_KIND[code] ?? classifyYearEndBlockerMessage(message),
         severity: 'high' as const,
         message,
@@ -27421,6 +27502,9 @@ export const tools: McpTool[] = [
           : {}),
         ...(code === 'NEXT_PERIOD_IMPORT_UNFINISHED'
           ? { remediation: getErrorEntry('PERIOD_HAS_UNFINISHED_SIE_IMPORT')?.remediation }
+          : {}),
+        ...(code === 'UNDERLAG_FETCH_UNFINISHED'
+          ? { remediation: { ...getErrorEntry('PERIOD_UNDERLAG_FETCH_UNFINISHED')?.remediation, args: { provider } } }
           : {}),
       }))
 
@@ -27678,6 +27762,11 @@ export const tools: McpTool[] = [
           throw new OperationError(refusal.errorCode, { messageSv: refusal.sv, messageEn: refusal.en })
         }
       }
+
+      // The close locks the year, so it waits for the underlag still being
+      // fetched to it. Readiness refuses it at approval
+      // (underlag_fetch_unfinished), so it is never staged.
+      await assertUnderlagFetched(supabase, companyId, period, 'year_end')
 
       // The closing account is the form's (AB 2099, förening 2069, EF 2010):
       // the preview names the one executeYearEndClosing will post to, so
@@ -30833,16 +30922,15 @@ export const tools: McpTool[] = [
         const installments = ([...((schedule.installments as InstallmentRow[]) ?? [])]).sort(
           (a, b) => a.period_month.localeCompare(b.period_month),
         )
-        const dissolved = sumOre(
-          installments.filter((i) => i.status === 'posted').map((i) => Number(i.amount)),
-        )
-        const total = Number(schedule.total_amount)
         return {
           ...schedule,
           installments,
-          dissolved_amount: dissolved,
-          remaining_amount:
-            schedule.status === 'cancelled' ? 0 : roundOre(total - dissolved),
+          dissolved_amount: accrualPosted(installments),
+          remaining_amount: accrualRemaining({
+            status: String(schedule.status),
+            total_amount: Number(schedule.total_amount),
+            installments,
+          }),
         }
       })
       return { schedules, count: schedules.length }
@@ -32581,7 +32669,8 @@ assertRecommendedLoadoutsValid(new Set(tools.map((t) => t.name)))
  * tools/list. Derived from the registry,
  * never hand-listed, so it cannot drift from bridgeRefusalReason (a test pins
  * that the two agree tool by tool). The bridges themselves are not in it: their
- * pass-through outputSchema is not the staged envelope.
+ * pass-through outputSchema is not the staged envelope. Nor is
+ * CARRIED_FOR_OLD_LISTS, which is called directly by every current client.
  */
 export const STAGE_BRIDGE_TARGETS: readonly McpTool[] = tools.filter(
   (t) => isStagingTool(t) && !isDefaultCatalogTool(t) && t.annotations.effect !== 'read_only',
@@ -33289,6 +33378,20 @@ function rateLimitedToolError(o: {
 }
 
 /**
+ * The tool result of a tools/call whose key could not be checked, because the
+ * database behind it did not answer: TRANSIENT_ERROR (retryable) with
+ * details.retry_after_seconds, so a program waits that long and repeats the
+ * same call with the key it has.
+ */
+function uncheckedKeyToolError(answer: ApiKeyRefusalAnswer, toolName: string): AgentToolError {
+  const { error } = toToolError(
+    Object.assign(codedRefusal('TRANSIENT_ERROR', answer.messageSv, answer.remediation), { messageEn: answer.messageEn }),
+    { toolName }
+  )
+  return { error: { ...error, details: { retry_after_seconds: getErrorEntry('TRANSIENT_ERROR')?.retryAfterSeconds } } }
+}
+
+/**
  * Handle an MCP JSON-RPC request.
  * Auth is done via Bearer API key (extension route has skipAuth: true).
  *
@@ -33440,6 +33543,20 @@ async function handleMcpMessage(request: Request, parsed: ParsedMcpBody): Promis
     const authResult = await validateApiKey(token, { count: countedCall })
     if ('error' in authResult) {
       const status = authResult.status
+      const refusedToolCall = (refusal: AgentToolError) => {
+        // A stateless-core client (spec 2026-07-28) gets resultType, as
+        // decorate() below gives every other result.
+        const meta = (body.params?._meta ?? {}) as Record<string, unknown>
+        const version = meta[META_PROTOCOL_VERSION]
+        const stateless = typeof version === 'string' && version >= STATELESS_PROTOCOL_VERSION
+        return NextResponse.json(
+          jsonRpc(body.id ?? null, {
+            ...(stateless ? { resultType: 'complete' } : {}),
+            content: [{ type: 'text', text: JSON.stringify(projectMcpPayload(refusal, toolNamespace), null, 2) }],
+            isError: true,
+          })
+        )
+      }
       if (status === 429) {
         // Over the key's per-minute limit (issue #225). Nothing was run. A
         // tools/call answers as a tool result a program can branch on
@@ -33490,18 +33607,7 @@ async function handleMcpMessage(request: Request, parsed: ParsedMcpBody): Promis
             userId: rateLimit?.userId ?? '',
             companyId: rateLimit?.companyId ?? null,
           })
-          // A stateless-core client (spec 2026-07-28) gets resultType, as
-          // decorate() below gives every other result.
-          const meta = (body.params?._meta ?? {}) as Record<string, unknown>
-          const version = meta[META_PROTOCOL_VERSION]
-          const stateless = typeof version === 'string' && version >= STATELESS_PROTOCOL_VERSION
-          return NextResponse.json(
-            jsonRpc(body.id ?? null, {
-              ...(stateless ? { resultType: 'complete' } : {}),
-              content: [{ type: 'text', text: JSON.stringify(projectMcpPayload(limited, toolNamespace), null, 2) }],
-              isError: true,
-            })
-          )
+          return refusedToolCall(limited)
         }
         return new Response(authResult.error, {
           status: 429,
@@ -33511,11 +33617,19 @@ async function handleMcpMessage(request: Request, parsed: ParsedMcpBody): Promis
           },
         })
       }
-      // A coded refusal (a paused agent, a suspended service account)
-      // answers its own structured error, the same 403 envelope v1 and
-      // /api/events give: the key itself is live, so a 401 challenge would
-      // only send the client into a sign-in that cannot fix it (a reconnect
-      // lands on the same paused agent). Everything else is the challenge.
+      // A key that could not be checked (the database did not answer) is told
+      // to a tools/call as a tool result, like the limit above. Whose call it
+      // was is not known, so no mcp.tool_called event counts it.
+      if (requestedTool !== null && authResult.code === 'TRANSIENT_ERROR' && authResult.answer) {
+        noteCompletionLog(request, { fields: { outcome: 'error', errorCode: authResult.code } })
+        return refusedToolCall(uncheckedKeyToolError(authResult.answer, requestedTool))
+      }
+      // A coded refusal (a paused agent, a suspended service account, a key
+      // that could not be checked) answers its own structured error, the same
+      // envelope v1 and /api/events give: the key itself is live, or nothing
+      // is known against it, so a 401 challenge would only make the client
+      // drop it for a sign-in that cannot fix it (a reconnect lands on the
+      // same paused agent). Everything else is the challenge.
       if (authResult.code) {
         return errorResponseFromCode(authResult.code, log, { reason: authResult.error, ...authResult.answer })
       }

@@ -530,6 +530,35 @@ describe('auditRowToEvent: bypassed guards (issue #2366)', () => {
     )
   })
 
+  it('names the payment another one of the same amount and date was booked beside', () => {
+    const ev = auditRowToEvent(
+      bypassRow({
+        guard: 'payment_already_recorded',
+        reason: 'seen',
+        payment_amount: 400,
+        candidate_count: 1,
+        candidates: [
+          { transaction_id: null, date: '2026-05-12', amount: 400, match_reason: 'same_payment', match_confidence: 1, journal_entry_id: 'entry-2' },
+        ],
+      }),
+      ctxWithEntries([
+        { id: 'entry-1', voucher_series: 'E', voucher_number: 8 },
+        { id: 'entry-2', voucher_series: 'E', voucher_number: 7 },
+      ]),
+    )!
+    expect(ev).toMatchObject({
+      code: 'payment.already_recorded_guard_bypassed',
+      event: 'Dubbelbetalningskontroll förbikopplad',
+      object: 'E8',
+    })
+    expect(ev.details).toEqual([
+      'Kontroll: betalning på samma belopp och datum finns redan på faktura LF-7',
+      'Orsak: användaren hade sett den betalningen och bokförde en till',
+      'Betalning: 400,00 SEK, 2026-05-12, konto 1930',
+      'Möjliga dubbletter vid bokföringstillfället (1): 2026-05-12 400,00 (samma belopp och datum, verifikation E7)',
+    ])
+  })
+
   it('says so when the guard could not be re-run, rather than reading as "no duplicates"', () => {
     const ev = auditRowToEvent(bypassRow({ detector_failed: true }), ctxWithEntries([]))!
     expect(ev.object).toBe('Leverantörsfaktura LF-7')
@@ -3517,6 +3546,47 @@ describe('generateBehandlingshistorik: a period decision is one event', () => {
       'Väntande underskrifter som inte längre kan göras: 2',
     ])
     expect(events[0].actor.label).toBe('Byråns nyckel åt Användare user-1')
+  })
+
+  it('a byrå admin\'s reopen shows once too, and says it was the byrå', async () => {
+    const closed = { is_closed: true, closed_at: CLOSED, locked_at: CLOSED, closing_entry_id: 'ce-1' }
+    const events = await eventsFor([
+      triggerRow({
+        id: 'trig',
+        action: 'UPDATE',
+        old_state: periodRow(closed),
+        new_state: periodRow({ closing_entry_id: 'ce-1' }),
+      }),
+      ownerReopenRow({
+        id: 'byra-reopen',
+        description:
+          'Fiscal year reopened by a byrå admin: RÅ 2025 (2025-01-01 to 2025-12-31). The byrå admin confirmed the ' +
+          'årsredovisning was not signed, adopted at a stämma or filed; the year-end closing is reversed by storno, nothing is deleted.',
+        old_state: closed,
+        new_state: {
+          is_closed: false,
+          closed_at: null,
+          locked_at: null,
+          resumed: false,
+          confirmation: {
+            confirmed_name: 'RÅ 2025',
+            annual_report_not_signed_adopted_or_filed: true,
+            confirmed_by: 'byra_admin',
+          },
+        },
+      }),
+    ])
+
+    expect(events).toHaveLength(1)
+    expect(events[0]).toMatchObject({
+      id: 'audit:byra-reopen',
+      code: 'period.reopened',
+      event: 'Räkenskapsår öppnat igen av byråns administratör (bokslutet återförs med storno)',
+      object: 'RÅ 2025',
+    })
+    expect(events[0].details).toEqual([
+      'Byråns administratör bekräftade att årsredovisningen inte är undertecknad, fastställd på stämma eller inskickad',
+    ])
   })
 
   it('an owner\'s reopen of a year left open with its closing entry, and locked again, shows once too', async () => {

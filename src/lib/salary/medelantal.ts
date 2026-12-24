@@ -68,28 +68,79 @@ export function computeMedelantalAnstallda(
 }
 
 /**
- * The figure the årsredovisning discloses: a manual override from
- * arsredovisning_narratives when the user has set one, otherwise the FTE
- * average above. One resolver so the PDF note, the iXBRL fact, and any
- * other reader cannot disagree about which number wins.
+ * Whether anyone in the register was employed on some day of the period. An
+ * average that rounds to 0 does not say so: someone employed a few hours a
+ * week is an employee all the same. An end date before the start date holds no
+ * day, as in the average.
  */
-export function resolveMedelantalAnstallda(
-  override: number | null | undefined,
-  employees: EmployeePeriodInput[],
+export function hadEmployeeInPeriod(
+  employees: ReadonlyArray<Pick<EmployeePeriodInput, 'employment_start' | 'employment_end'>>,
   periodStartIso: string,
   periodEndIso: string,
-): number {
-  if (hasMedelantalOverride(override)) {
-    return Math.round(override)
-  }
-  return computeMedelantalAnstallda(employees, periodStartIso, periodEndIso)
+): boolean {
+  return employees.some(
+    (e) =>
+      e.employment_start <= periodEndIso
+      && (!e.employment_end || (e.employment_end >= periodStartIso && e.employment_end >= e.employment_start)),
+  )
+}
+
+/** Medelantal anställda in one räkenskapsår, as far as Accounted knows it. */
+export interface YearMedelantal {
+  /** The figure, or null when Accounted does not know it. */
+  figure: number | null
+  /**
+   * Somebody was employed in the year: it paid salaries, or the register has
+   * an employee on some day of it. A figure of 0 does not say that nobody
+   * was: someone employed for less than half a full-time year rounds to 0.
+   */
+  employed: boolean
 }
 
 /**
- * Whether a manual medelantal figure is set (0 included: "no employees" as
- * a deliberate statement). The one predicate the resolver and the note
- * builder share, so "override wins" and "override is missing" agree.
+ * The year's figure: the one typed on its årsredovisning (a manual override
+ * on arsredovisning_narratives) when there is one, otherwise the FTE average
+ * above. Null when the year paid salaries but nobody in the register was
+ * employed in it: a year imported from another system, or salaries booked by
+ * hand. 0 would say that nobody was employed.
+ *
+ * One reading per year (buildArsredovisningReport), so the note, the iXBRL
+ * document and the size limits cannot disagree about the number.
  */
-export function hasMedelantalOverride(override: number | null | undefined): override is number {
+export function medelantalOfYear(year: {
+  override: number | null | undefined
+  employees: EmployeePeriodInput[]
+  periodStart: string
+  periodEnd: string
+  /** The salaries the year paid, 0 for none. */
+  salaries: number
+}): YearMedelantal {
+  const { override, employees, periodStart, periodEnd, salaries } = year
+  const registered = hadEmployeeInPeriod(employees, periodStart, periodEnd)
+  const employed = registered || salaries !== 0
+  if (hasMedelantalOverride(override)) return { figure: Math.round(override), employed }
+  if (employed && !registered) return { figure: null, employed }
+  return { figure: computeMedelantalAnstallda(employees, periodStart, periodEnd), employed }
+}
+
+/**
+ * The note's text while the year's figure is not known. Versions locked
+ * before the figure was asked for hold these words, and holdsMissingMedelantal
+ * finds them there, so they stay as they are.
+ */
+export const MEDELANTAL_MISSING_NOTE =
+  'Uppgift om medelantal anställda saknas: ange antalet under Årsredovisning (not Medelantal anställda).'
+
+/**
+ * Whether the notes say that the year's figure is missing. ÅRL 5 kap. 20 §
+ * owes it, so such a report is not locked (AR-NOTE-EMPLOYEES-UNKNOWN) and
+ * such a version not filed (ACC-MEDELANTAL).
+ */
+export function holdsMissingMedelantal(notes: ReadonlyArray<{ body: string }>): boolean {
+  return notes.some((note) => note.body === MEDELANTAL_MISSING_NOTE)
+}
+
+/** Whether a figure is typed for the year (0 included: "no employees" as a deliberate statement). */
+function hasMedelantalOverride(override: number | null | undefined): override is number {
   return typeof override === 'number' && Number.isFinite(override) && override >= 0
 }

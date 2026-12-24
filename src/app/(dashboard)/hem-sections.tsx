@@ -16,6 +16,7 @@ import {
   readBankConnections,
   readHemAiConnection,
   readHemFirstTaskClient,
+  readHemMoveReceipt,
   readSkatteverketConnected,
 } from './hem-reads'
 import NewUserChecklist from '@/components/onboarding/NewUserChecklist'
@@ -26,6 +27,7 @@ import {
 } from '@/lib/skatteverket/ombud-access'
 import AttGoraSection, { type HemNextStepFacts } from '@/components/dashboard/AttGoraSection'
 import { HemAgentQuestions } from '@/components/dashboard/HemAgentQuestions'
+import { HemMoveReceipt } from '@/components/dashboard/HemMoveReceipt'
 import ResumePane from '@/components/dashboard/ResumePane'
 import { HemNotices } from '@/components/dashboard/HemNotices'
 import {
@@ -390,8 +392,8 @@ export async function HemPanesSection({
   // And for supplier invoices with bank details nobody approved: one row per
   // invoice, the count is the list's length.
   const supplierPayeeChangesPromise = listSupplierPayeeChangesDue(supabase, companyId)
-  // And for supplier invoices whose bank payment did not go through: one row
-  // per invoice, the count is the list's length.
+  // And for the bank payments that did not go through: the count is the
+  // list's length.
   const paymentsFailedPromise = listPaymentsFailedDue(supabase, companyId)
   // And the supplier invoices that wait to be paid: one Betala row, without
   // the ones the failed-payment rows above already show.
@@ -441,6 +443,7 @@ export async function HemPanesSection({
     firstTaskClient,
     hasSkatteverketConnected,
     asksAboutQuestions,
+    moveReceipt,
     nextStep,
     preparedBankRows,
   ] =
@@ -500,6 +503,7 @@ export async function HemPanesSection({
       readHemFirstTaskClient(userId),
       readSkatteverketConnected(companyId, userId),
       view === 'hem' ? asksAboutAgentQuestions(companyId, userId) : false,
+      view === 'hem' ? readHemMoveReceipt(companyId, userId, now) : null,
       view === 'hem' ? readNextStepFacts(companyId, userId, now) : null,
       // Counted as the row itself counts: every open row on Att bokföra, else the untriaged ones.
       isHemNextStepEnabled(companyId)
@@ -558,11 +562,13 @@ export async function HemPanesSection({
   // the headline before Kom igång: an owner or admin of a company with the
   // question list switched on that has not answered (asksAboutAgentQuestions;
   // nothing is read for any other company). Never in front of the page.
+  // The receipt of a move here comes after both, until the person closes it.
   const afterHeadline =
-    view !== 'hem' ? null : asksAboutQuestions ? (
+    view !== 'hem' ? null : asksAboutQuestions || moveReceipt ? (
       <>
-        <HemAgentQuestions companyId={companyId} filled={!setupOpen} />
+        {asksAboutQuestions && <HemAgentQuestions companyId={companyId} filled={!setupOpen} />}
         {checklist}
+        {moveReceipt && <HemMoveReceipt receipt={moveReceipt} companyId={companyId} />}
       </>
     ) : (
       checklist

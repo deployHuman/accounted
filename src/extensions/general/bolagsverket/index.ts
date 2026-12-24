@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { validatePersonnummer } from '@/lib/salary/personnummer-format'
 import type { Extension, ExtensionContext } from '@/lib/extensions/types'
 import { createServiceClientNoCookies } from '@/lib/auth/api-keys'
-import { errorResponseFromCode } from '@/lib/errors/get-structured-error'
+import { errorResponse, errorResponseFromCode } from '@/lib/errors/get-structured-error'
 import { createLogger } from '@/lib/logger'
 import {
   BolagsverketClient,
@@ -18,6 +18,7 @@ import { ACTIVE_SUBMISSION_STATUSES } from '@/lib/bokslut/arsredovisning/bolagsv
 import type { BolagsverketEnvironment, HandelseMeddelande } from './types'
 import { stockholmYearMonth } from '@/lib/dates/iso'
 import { getErrorEntry } from '@/lib/errors/structured-errors'
+import { isSandboxCompanyOrThrow } from '@/lib/sandbox/guard'
 import type {
   ArsredovisningFilingFailure,
   BolagsverketFilingServices,
@@ -101,8 +102,14 @@ export function filingReleaseEnabled(): boolean {
  * Validation: the value must be one of test|accept|prod and must not exceed
  * the BOLAGSVERKET_ENV ceiling (a member with settings access must not be
  * able to point a hosted tenant at prod and ride the platform certificate).
+ *
+ * A sandbox company has none: its books are made up, so nothing is filed from
+ * it and Bolagsverket is asked nothing about it.
  */
 async function resolveEnvironment(ctx: Pick<ExtensionContext, 'supabase' | 'companyId'>): Promise<BolagsverketEnvironment> {
+  if (await isSandboxCompanyOrThrow(ctx.supabase, ctx.companyId)) {
+    throw new BolagsverketSubmissionError('SANDBOX_BLOCKED', 'A sandbox company has no Bolagsverket environment.')
+  }
   const { data, error } = await ctx.supabase
     .from('extension_data')
     .select('value')
@@ -714,13 +721,17 @@ export const bolagsverketExtension: Extension = {
         }
         const serviceClient = createServiceClientNoCookies()
         const { handleWebhook } = await submissionService()
-        const result = await handleWebhook(
-          serviceClient,
-          message,
-          request.headers.get('auth'),
-          webhookLog,
-        )
-        return NextResponse.json(result.body, { status: result.status })
+        try {
+          const result = await handleWebhook(
+            serviceClient,
+            message,
+            request.headers.get('auth'),
+            webhookLog,
+          )
+          return NextResponse.json(result.body, { status: result.status })
+        } catch (err) {
+          return errorResponse(err, webhookLog)
+        }
       },
     },
     {

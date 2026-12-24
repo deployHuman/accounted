@@ -114,8 +114,10 @@ export interface BookRunArgs {
   confirmPaymentDateAhead?: boolean
 }
 
+// f_skatt_status is the card's, for the approval's "ej verifierad" warning
+// only: the figures read the payslip's own (isFSkattPayslip).
 const ROSTER_SELECT =
-  '*, employee:employees(first_name, last_name, employment_type, personnel_category, default_dimensions, f_skatt_status, clearing_number, bank_account_number, email)'
+  '*, employee:employees(first_name, last_name, employment_type, personnel_category, default_dimensions, f_skatt_status, clearing_number, bank_account_number, email, rd_deduction)'
 
 type RosterRow = SalaryRosterRow & Record<string, unknown> & {
   tax_withheld_override: number | null

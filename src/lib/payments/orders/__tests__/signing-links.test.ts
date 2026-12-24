@@ -305,9 +305,11 @@ describe('resolvePaymentSigningLink', () => {
   })
 
   it('throws a failed read instead of calling the link not found', async () => {
-    const timeout = { code: '57014', message: 'canceling statement due to statement timeout' }
-    db.setTable('payment_signing_links', { data: null, error: timeout })
-    await expect(resolvePaymentSigningLink(db.supabase as never, token)).rejects.toMatchObject(timeout)
+    db.setTable('payment_signing_links', { data: null, error: { code: '57014', message: 'canceling statement due to statement timeout' } })
+    await expect(resolvePaymentSigningLink(db.supabase as never, token)).rejects.toMatchObject({
+      code: 'TRANSIENT_ERROR',
+      message: expect.stringContaining('statement timeout'),
+    })
   })
 
   it('refuses an expired and a cancelled link', async () => {
@@ -398,6 +400,37 @@ describe('cancelPaymentSigningLink', () => {
     expect(await cancelPaymentSigningLink(ctx, { signingLinkId: LINK_ID })).toMatchObject({ ok: false, code: 'PAYMENT_SIGNING_LINK_NOT_FOUND' })
     db.setTable('payment_signing_links', { data: linkRow({ consumed_at: new Date().toISOString() }) })
     expect(await cancelPaymentSigningLink(ctx, { signingLinkId: LINK_ID })).toMatchObject({ ok: false, code: 'PAYMENT_SIGNING_LINK_NOT_OPEN' })
+  })
+
+  it.each([
+    ['signed through', { consumed_at: '2026-12-01T10:00:00Z' }, { ok: false, code: 'PAYMENT_SIGNING_LINK_NOT_OPEN' }],
+    ['cancelled by someone else', { cancelled_at: '2026-12-01T10:00:00Z' }, { ok: true, data: { signing_link_id: LINK_ID, cancelled: true } }],
+  ])('answers what closed the link when it was %s between the read and the write', async (_what, closed, answer) => {
+    db.setTable('payment_signing_links', [{ data: linkRow() }, { data: [] }, { data: linkRow(closed) }])
+    expect(await cancelPaymentSigningLink(ctx, { signingLinkId: LINK_ID })).toMatchObject(answer)
+  })
+
+  it('says on a dry run that a BankID was started from the link', async () => {
+    db.setTable('payment_signing_links', { data: linkRow({ batch_id: 'b-link' }) })
+    db.setTable('payment_orders', { data: [order('o1', { status: 'submitted', batch_id: 'b-link' }), order('o2', { status: 'submitted', batch_id: 'b-link' })] })
+    db.setTable('payment_order_batches', { data: { id: 'b-link', status: 'created' } })
+    expect(await cancelPaymentSigningLink(ctx, { signingLinkId: LINK_ID, dryRun: true })).toMatchObject({ ok: true, preview: { state: 'in_signing' } })
+  })
+
+  it('answers what the link covers on a dry run, under the same rules, and cancels nothing', async () => {
+    db.setTable('payment_signing_links', { data: linkRow() })
+    db.setTable('payment_orders', { data: [order('o1'), order('o2')] })
+    expect(await cancelPaymentSigningLink(ctx, { signingLinkId: LINK_ID, dryRun: true })).toMatchObject({
+      ok: true,
+      dryRun: true,
+      preview: { signing_link_id: LINK_ID, state: 'ready', recipient_email: 'anna@example.se', payment_order_ids: ['o1', 'o2'], order_count: 2, total_amount: 1475, currency: 'SEK', already_cancelled: false },
+    })
+    db.setTable('payment_signing_links', { data: linkRow({ consumed_at: new Date().toISOString() }) })
+    expect(await cancelPaymentSigningLink(ctx, { signingLinkId: LINK_ID, dryRun: true })).toMatchObject({ ok: false, code: 'PAYMENT_SIGNING_LINK_NOT_OPEN' })
+    db.setTable('company_members', { data: { role: 'member' } })
+    db.setTable('payment_signing_links', { data: linkRow() })
+    expect(await cancelPaymentSigningLink({ ...ctx, userId: OTHER_USER }, { signingLinkId: LINK_ID, dryRun: true })).toMatchObject({ ok: false, code: 'FORBIDDEN' })
+    expect(db.payloads('payment_signing_links', 'update')).toEqual([])
   })
 })
 
@@ -492,6 +525,25 @@ describe('describePaymentSigningLink', () => {
     const page = await describePaymentSigningLink(db.supabase as never, linkRow())
     expect(page.possible_duplicates).toEqual([])
     expect(db.findCalls('payment_orders', 'select')).toHaveLength(1)
+  })
+
+  it('says of a salary in the basket why it looks paid already, for whoever signs it without a login', async () => {
+    const [paid, waiting] = [employeeOrder('o1'), { ...employeeOrder('o2'), amount: 28000 }]
+    db.setTable('payment_orders', { data: [paid, waiting] })
+    db.setTable('salary_runs', { data: [{ id: 'run-1', status: 'approved', payment_date: '2026-10-25', payment_file_generated_at: null, salary_entry_id: null }] })
+    db.setTable('transactions', {
+      data: [{ id: 'tx-1', date: '2026-10-23', value_date: '2026-10-23', amount: -737.5, currency: 'SEK', cash_account_id: 'acct-1', journal_entry_id: null, is_ignored: false }],
+    })
+
+    const page = await describePaymentSigningLink(db.supabase as never, linkRow())
+
+    expect(page.orders.map((o) => o.looks_paid)).toEqual([[{ code: 'bank_row', date: '2026-10-23' }], undefined])
+    // The table mock answers every column: the basket's own read must name the ones the check goes by.
+    for (const column of ['salary_run_id', 'employee_id', 'cash_account_id', 'requested_execution_date', 'created_at']) expect(db.findCall('payment_orders', 'select')?.[0]).toContain(column)
+
+    // Advisory: the page opens without the reason when it cannot be read.
+    db.setTable('salary_runs', { data: null, error: { message: 'boom' } })
+    expect((await describePaymentSigningLink(db.supabase as never, linkRow())).orders.map((o) => o.looks_paid)).toEqual([undefined, undefined])
   })
 
   it('names the sender by name without a byrå, and reads the link\'s signing', async () => {

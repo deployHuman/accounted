@@ -140,6 +140,7 @@ export const SINGLE_ACTION_WARNING_KEYS: Readonly<Record<string, string>> = {
   mark_salary_run_paid: 'warning_mark_salary_run_paid',
   correct_salary_run: 'warning_correct_salary_run',
   set_payslip_adjustment: 'warning_set_payslip_adjustment',
+  set_rd_deduction_month: 'warning_set_rd_deduction_month',
   set_worked_days: 'warning_set_worked_days',
   delete_worked_days: 'warning_delete_worked_days',
   set_pay_inputs: 'warning_set_pay_inputs',
@@ -171,6 +172,7 @@ export const SINGLE_ACTION_WARNING_KEYS: Readonly<Record<string, string>> = {
   confirm_supplier_payee: 'warning_confirm_supplier_payee',
   bank_feed_invite: 'warning_bank_feed_invite',
   request_payment_signature: 'warning_request_payment_signature',
+  cancel_payment_signing_link: 'warning_cancel_payment_signing_link',
   book_invoice: 'warning_book_invoice',
   bulk_book_invoices: 'warning_bulk_book_invoices',
   book_supplier_invoice: 'warning_book_supplier_invoice',
@@ -232,6 +234,7 @@ export const SINGLE_ACTION_WARNING_KEYS: Readonly<Record<string, string>> = {
   change_supplier_invoice_supplier: 'warning_change_supplier_invoice_supplier',
   delete_dimension: 'warning_delete_dimension',
   create_invoice: 'warning_create_invoice',
+  create_byra_time_invoices: 'warning_create_byra_time_invoices',
   create_self_billed_invoice: 'warning_create_self_billed_invoice',
   categorize_transaction: 'warning_categorize_transaction',
   match_transaction_invoice: 'warning_match_transaction_invoice',
@@ -386,12 +389,21 @@ function changesInvoicePayee(params: Record<string, unknown>): boolean {
 }
 
 /**
+ * Below the high tier, but with a sentence the approver has to read before the
+ * click: a cancelled signing link does not stop a BankID already started from
+ * it. The row shows that sentence on hover only, which a finger never opens.
+ */
+const READ_BEFORE_APPROVAL: ReadonlySet<string> = new Set(['cancel_payment_signing_link'])
+
+/**
  * Whether a proposal's approval is made in its review, where its sentence is
  * read first, rather than on its row: one that cannot be taken back, or one
- * that changes a setting (approvalConsequence 'final' or 'changes'). A
- * proposal that books is approved on its row like any booking.
+ * that changes a setting (approvalConsequence 'final' or 'changes'), and a
+ * type in READ_BEFORE_APPROVAL. A proposal that books is approved on its row
+ * like any booking.
  */
 export function approvesInReview(op: { operation_type: string; risk_level?: string | null }): boolean {
+  if (READ_BEFORE_APPROVAL.has(op.operation_type)) return true
   const consequence = approvalConsequence(op.operation_type, op.risk_level)
   return consequence === 'final' || consequence === 'changes'
 }
@@ -481,9 +493,9 @@ export function rejectionCategoryLabel(
  *   running a second, looser policy. The UI sentence stays conditional
  *   ("om ... avser en mottagen handling"): accruals and FX entries
  *   legitimately lack a kvitto.
- * - salary_unpaid: prepare_salary_payment_orders notes, for a paid or booked
- *   run or one with a payment file, that the person approving confirms the
- *   pay has not left another way. The server writes it once, in Swedish, for
+ * - salary_unpaid: prepare_salary_payment_orders notes, for a run whose pay may
+ *   have left already, that the person approving confirms that it has
+ *   not left another way. The server writes it once, in Swedish, for
  *   the agent's staging answer too; the UI says it in the viewer's language.
  *   The type posts nothing, so no other advisory joins its note.
  * - vat: create_invoice and update_invoice stage the VAT-treatment

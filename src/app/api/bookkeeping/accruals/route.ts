@@ -4,19 +4,24 @@ import { withRouteContext } from '@/lib/api/with-route-context'
 import { validateBody, validateQuery } from '@/lib/api/validate'
 import { errorResponse } from '@/lib/errors/get-structured-error'
 import {
+  CREATE_DAY_IS_FOR_DEFERRALS,
   CREATE_NEEDS_A_PERIOD,
   CreateManualAccrualFields,
   accrualSchedulesCreate,
+  createDayApplies,
   createNamesPeriod,
 } from '@/lib/operations/accrual-schedules'
 import { sessionFailureResponse } from '@/lib/operations/session'
 import { installmentDueDate } from '@/lib/bookkeeping/accruals/service'
+import { hasUnfinishedUndo, type ScheduleInvoice } from '@/lib/bookkeeping/accruals/unfinished-undo'
 import type { AccrualSchedule, AccrualScheduleInstallment } from '@/types'
 import { todayIsoStockholm } from '@/lib/dates/iso'
 
 const CreateBodySchema = CreateManualAccrualFields.extend({
   dry_run: z.boolean().optional(),
-}).refine(createNamesPeriod, CREATE_NEEDS_A_PERIOD)
+})
+  .refine(createNamesPeriod, CREATE_NEEDS_A_PERIOD)
+  .refine(createDayApplies, CREATE_DAY_IS_FOR_DEFERRALS)
 
 const ListQuerySchema = z.object({
   status: z.enum(['active', 'completed', 'cancelled', 'all']).default('active'),
@@ -48,7 +53,9 @@ export const GET = withRouteContext(
 
     let query = supabase
       .from('accrual_schedules')
-      .select('*, installments:accrual_schedule_installments(*)')
+      .select(
+        '*, installments:accrual_schedule_installments(*), supplier_invoice:supplier_invoices!supplier_invoice_id(status), invoice:invoices!invoice_id(status)',
+      )
       .eq('company_id', companyId)
       .order('created_at', { ascending: false })
 
@@ -67,12 +74,12 @@ export const GET = withRouteContext(
     const today = todayIsoStockholm()
     let dueCount = 0
     const schedules = ((data ?? []) as Array<
-      AccrualSchedule & { installments: AccrualScheduleInstallment[] }
+      AccrualSchedule & ScheduleInvoice & { installments: AccrualScheduleInstallment[] }
     >).map((schedule) => {
       const installments = [...(schedule.installments ?? [])].sort((a, b) =>
         a.period_month.localeCompare(b.period_month),
       )
-      if (schedule.status === 'active') {
+      if (schedule.status === 'active' && !hasUnfinishedUndo(schedule)) {
         dueCount += installments.filter(
           (i) => i.status === 'pending' && installmentDueDate(schedule, i.period_month) <= today,
         ).length

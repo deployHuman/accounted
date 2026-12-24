@@ -620,10 +620,19 @@ export const PATCH = withApiV1<{ params: Promise<{ companyId: string; id: string
       // 0-row update instead of rewriting a now-issued invoice.
       const { data: updatedRow, error: updateErr } = await ctx.supabase
         .from('invoices')
-        .update({ ...build.invoiceFields, ...updateData, updated_at: new Date().toISOString() })
+        .update({
+          ...build.invoiceFields,
+          ...updateData,
+          // Not editable here, so not written: a send can have given the draft
+          // another link since it was read.
+          payment_link_url: undefined,
+          updated_at: new Date().toISOString(),
+        })
         .eq('company_id', ctx.companyId!)
         .eq('id', invoiceId)
         .eq('status', 'draft')
+        // The type the fields above were worked out for: the editor can have changed it since.
+        .eq('document_type', build.invoiceFields.document_type)
         .select(INVOICE_PATCH_RESPONSE_COLUMNS)
         .maybeSingle()
 
@@ -633,7 +642,7 @@ export const PATCH = withApiV1<{ params: Promise<{ companyId: string; id: string
       if (!updatedRow) {
         return v1ErrorResponseFromCode('INVOICE_UPDATE_NOT_DRAFT', ctx.log, {
           requestId: ctx.requestId,
-          details: { reason: 'Invoice transitioned out of draft during update.' },
+          details: { reason: 'Invoice transitioned out of draft, or became another type of document, during update.' },
         })
       }
 
