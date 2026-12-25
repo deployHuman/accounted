@@ -63,7 +63,6 @@ export const HAND_WRITTEN_TOOL_MODULES: Readonly<Partial<Record<ModuleId, readon
     'gnubok_get_document_content',
     'gnubok_list_accrual_schedules',
     'gnubok_run_currency_revaluation',
-    'gnubok_list_purchase_categories',
   ],
   transactions: [
     'gnubok_list_uncategorized_transactions',
@@ -252,6 +251,7 @@ export const HAND_WRITTEN_TOOL_MODULES: Readonly<Partial<Record<ModuleId, readon
     'gnubok_list_byra_tasks',
     'gnubok_list_byra_time',
     'gnubok_byra_time_weeks',
+    'gnubok_byra_work_without_time',
     'gnubok_log_byra_time',
     'gnubok_update_byra_time',
     'gnubok_remove_byra_time',

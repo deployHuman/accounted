@@ -41,6 +41,7 @@ import { EXTEND_FIRST_FISCAL_YEAR_SV } from './missing-fiscal-year'
 import { isIsoDateShaped } from '@/lib/invariants/iso-date'
 import { bankRowAlreadyBookedMessages } from './match-si-tx-already-booked'
 import { FOREIGN_KEY_REFUSAL_CODES, foreignKeyRefusal } from './foreign-key-refusal'
+import { databaseRefusal } from './database-refusal'
 import { DOCUMENT_PERIOD_LOCK_REFUSAL } from './document-period-lock-refusal'
 import { ACCOUNT_NUMBER_MESSAGE } from '@/lib/invariants/account-number'
 import { syncHoldMessage } from '@/lib/bank-sync/sync-hold-message'
@@ -313,6 +314,18 @@ function tryMatchKnownError(message: string): string | null {
 }
 
 /**
+ * A write to a year an SIE import still holds: the registry's sentence, for
+ * the text the database raised and for the engine's error around it. That text
+ * is Swedish behind a technical prefix, so it would be shown as it stands.
+ */
+function importHoldMessage(error: unknown, options: GetErrorMessageOptions): string | null {
+  const message = typeof error === 'object' && error !== null ? (error as { message?: unknown }).message : error
+  if (typeof message !== 'string' || databaseRefusal(message)?.code !== 'SIE_IMPORT_UNFINISHED') return null
+  const entry = getErrorEntry('SIE_IMPORT_UNFINISHED')
+  return entry ? pick({ sv: entry.message_sv, en: entry.message_en }, options.locale ?? 'sv') : fallbackMessage(options)
+}
+
+/**
  * A Postgres SQLSTATE (two-character class, three-character subclass) or a
  * PostgREST PGRSTnnn code. Every SQLSTATE carries a digit, which keeps an
  * all-letter five-character value (a ROT/RUT work code such as 'BUTIK') from
@@ -363,6 +376,19 @@ const KONTANTMETOD_CUTOFF_NAMED_REFUSALS: ReadonlySet<string> = new Set([
   'KONTANTMETOD_LEGACY_COVERED',
   'KONTANTMETOD_CUTOFF_ROT_PARTIAL_MANUAL',
   'KONTANTMETOD_CUTOFF_PAID_BEFORE_POSTING_MANUAL',
+])
+
+/**
+ * Linking an unbooked invoice to the verifikat that already books it, each
+ * refusal written where it is refused with what stands in the way
+ * (link-booked.ts, link-booked-invoice.ts). The registry's sentence for the
+ * code is Bokför's, or the agent registration's.
+ */
+const LINK_BOOKED_NAMED_REFUSALS: ReadonlySet<string> = new Set([
+  'SI_BOOK_NOT_BOOKABLE',
+  'SI_BOOK_CONFLICT',
+  'INVOICE_BOOK_NOT_BOOKABLE',
+  'INVOICE_REGISTER_VOUCHER_NOT_SALE',
 ])
 
 /**
@@ -701,6 +727,9 @@ export function getErrorMessage(
 function mapErrorMessage(error: unknown, options: GetErrorMessageOptions): string {
   const { locale = 'sv' } = options
 
+  const importHold = importHoldMessage(error, options)
+  if (importHold) return importHold
+
   // 1. If it's a string, check if it's already Swedish or matches a known pattern
   if (typeof error === 'string' && error.trim()) {
     if (isSwedishUserMessage(error)) return error
@@ -929,13 +958,15 @@ function mapErrorMessage(error: unknown, options: GetErrorMessageOptions): strin
       // account switched on or off on a connection that changed (it has no
       // account picker to open again, as the registry's says), and a salary to
       // an account the bank would not pay (it names the employees and what to
-      // correct). A conflict says which one it is; the registry's English for
-      // it is the one word.
+      // correct), and an invoice that cannot be linked to a verifikat (it
+      // says what stands in the way). A conflict says which one it is; the
+      // registry's English for it is the one word.
       if (
         locale === 'en' &&
         (FINANCE_LEASE_NAMED_REFUSALS.has(structured.code as string) ||
           KONTANTMETOD_CUTOFF_NAMED_REFUSALS.has(structured.code as string) ||
           VAT_REGISTRATION_NAMED_REFUSALS.has(structured.code as string) ||
+          LINK_BOOKED_NAMED_REFUSALS.has(structured.code as string) ||
           structured.code === 'SALARY_RUN_VACATION_PAY_UNDETERMINED' ||
           structured.code === 'SALARY_RUN_PAYMENT_FILE_MISSING_BANK_DETAILS' ||
           structured.code === 'SALARY_RUN_BANK_PAYMENT_EMPLOYEE_BANK_INVALID' ||

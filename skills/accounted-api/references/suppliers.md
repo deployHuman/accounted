@@ -1486,7 +1486,7 @@ Creates a link, valid 72 hours, to a page at /betala/<token> where the company's
 
 **Pitfalls:**
 - The url carries the credential: hand it to the signer only, once, and do not store it.
-- PAYMENT_ORDERS_WRONG_STATUS: an order is not approved (details.orders); approve it first. For the second signature, name every order of the signing that waits (details.missing).
+- PAYMENT_ORDERS_WRONG_STATUS: an order is not approved (details.orders); approve it first. For the second signature, name every order of the signing that waits (details.missing), and ask again later while the bank has not answered about one of them (details.bank_confirming).
 - PAYMENT_SECOND_SIGNATURE_IN_ONLINE_BANK: the bank takes the second signature in its online bank; nothing to sign on a page.
 - PAYMENT_SIGNING_LINK_ALREADY_OPEN: another open link covers an order (details.signing_link_ids); cancel it first (POST /payments/signing-links/{id}/cancel).
 - PAYMENT_ORDERS_MIXED_ACCOUNTS / PAYMENT_ORDERS_MIXED_CURRENCY: one link is one signing, from one account in one currency.
@@ -2884,7 +2884,7 @@ For an original supplier invoice with status credited: posts a storno cancelling
 
 **Pitfalls:**
 - Pass the ORIGINAL invoice id, not the credit note's: a credit note's id answers 400 SI_UNCREDIT_CREDIT_NOTE, on a dry run too. details.credited_invoice_id names its original; when it is null the credit note is linked to none and its credit cannot be undone here, so ask the person instead of picking an original. A credit note whose details.credit_note_status is reversed is already undone.
-- The credit note's verifikat must lie in an open, unlocked period: otherwise the dry run answers 400 PERIOD_LOCKED and the commit 400 SI_UNCREDIT_FAILED.
+- The credit's standing verifikat (the credit note's own, or the rättelse of it when it was corrected) must lie in an open, unlocked period: otherwise the dry run answers 400 PERIOD_LOCKED and the commit 409 TARGET_PERIOD_LOCKED or TARGET_PERIOD_CLOSED.
 - Once the underlag the credit released is booked again (another live supplier invoice, or a posted verifikat holding a copy), the undo answers 409 SI_UNCREDIT_REGISTERED_AGAIN with details.supplier_invoice_id or details.journal_entry_id: undone, the credit would book the purchase twice.
 - A credit verifikat already reversed by hand is fine: the row cleanup still runs and reversal_entry_id is null.
 

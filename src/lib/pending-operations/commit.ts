@@ -33,12 +33,12 @@ import {
   type CategorizeMatchedTransactionOpts,
 } from '@/lib/transactions/categorize-core'
 import { fetchExchangeRate, isExchangeRateTemporarilyUnavailable } from '@/lib/currency/riksbanken'
-import { matchPairs, setItemIgnored, unmatchLink } from '@/lib/reconciliation/actions'
+import { matchPairs, setItemIgnored, unmatchLink, type SkippedPair } from '@/lib/reconciliation/actions'
 import { ReconciliationSignoffError, signOffAccount } from '@/lib/reconciliation/signoff'
 import { bookResidualAndLink, ReconciliationResidualError } from '@/lib/reconciliation/residual'
 import { SKATTEKONTO_ACCOUNT_KEY } from '@/lib/reconciliation/schemas'
 import { SkattekontoLinkError } from '@/lib/skatteverket/skattekonto-link'
-import { getErrorMessage } from '@/lib/errors/get-error-message'
+import { getErrorMessage, isSwedishUserMessage } from '@/lib/errors/get-error-message'
 import { createCustomer, PERSONAL_NUMBER_CIPHERTEXT_RE, updateCustomer } from '@/lib/customers/customer-commands'
 import { toCustomerRecord } from '@/lib/customers/customer-record'
 import {
@@ -88,7 +88,7 @@ import { PackageSwitchParamsSchema, switchCompanyPackage } from '@/lib/suggestio
 import { createGrantFromOperation, revokeGrantFromOperation } from '@/lib/grants/commit'
 import { CreateGrantParamsSchema, GRANT_OPERATION_TYPES, RevokeGrantParamsSchema } from '@/lib/grants/types'
 import { grantsEnabled } from '@/lib/grants/flag'
-import { withAddedAccounts, type ApprovalProgress } from './added-accounts-answer'
+import { sentence, withAddedAccounts, type ApprovalProgress } from './added-accounts-answer'
 import { runInOperationCommit } from './commit-scope'
 import { recordOperationDecision } from '@/lib/suggestion-log/operation'
 import type { ApprovalDoor } from '@/lib/suggestion-log/approval-door'
@@ -112,6 +112,7 @@ import {
 import { linkOpeningBalance, OpeningBalanceExistsError } from '@/lib/import/opening-balance/existing'
 import { saveVoucherGapExplanation, voucherGapExplanationFromParams } from '@/lib/core/bookkeeping/voucher-gaps'
 import { MarkInvoiceSentPaidAtIssueSchema, SIEImportFlagsSchema } from '@/lib/api/schemas'
+import { nothingToCloseCode } from '@/lib/core/bookkeeping/nothing-to-close'
 import { closePeriod, lockPeriod, resolvePeriodStatusForDate } from '@/lib/core/bookkeeping/period-service'
 import {
   executeYearEndClosing,
@@ -292,6 +293,7 @@ import {
   type InvoiceWriteItemInput,
 } from '@/lib/invoices/build-invoice-write'
 import { deleteDraftInvoice } from '@/lib/invoices/delete-draft-invoice'
+import { invoiceDisplayNumber } from '@/lib/invoices/display'
 import { isEditableInvoiceDraft } from '@/lib/invoices/is-editable-draft'
 import { replaceInvoiceItems } from '@/lib/invoices/replace-invoice-items'
 import {
@@ -542,11 +544,24 @@ function accountingMethodRefusal(method: { code: AccountingMethodUnavailableCode
  * Catch-body shared by the ledger-writing executors: a BookkeepingError is
  * rethrown so the dispatcher maps it to a structured code; anything else
  * becomes a plain failure with the executor's fallback text and status. A
- * fiscal year gone since the proposal was made keeps its own code and sentence.
+ * fiscal year gone since the proposal was made, or held by an SIE import,
+ * keeps its own code and sentence.
  */
 function failUnlessBookkeepingError(err: unknown, fallback: string, status: number): ExecutorResult {
+  const held = unfinishedImportRefusal(err)
+  if (held) return held
   if (isBookkeepingError(err)) throw err
   return missingPeriodRefusal(err) ?? { error: err instanceof Error ? err.message : fallback, status }
+}
+
+/**
+ * The refusal for a year an SIE import still holds (lib/errors/database-refusal.ts),
+ * or null for any other error. Returned, not rethrown, so the dispatcher asks
+ * fixable-refusals.ts whether the proposal waits for the import.
+ */
+function unfinishedImportRefusal(err: unknown): ExecutorResult | null {
+  if ((err as { code?: unknown } | null)?.code !== 'SIE_IMPORT_UNFINISHED') return null
+  return { error: getErrorMessage(err), errorCode: 'SIE_IMPORT_UNFINISHED', status: 409 }
 }
 
 /** The refusal for a fiscal year gone since the proposal was made, or null for any other error. */
@@ -1226,12 +1241,12 @@ async function commitUpdateArticle(
 async function commitIgnoreTransaction(
   supabase: SupabaseClient,
   companyId: string,
-  params: Record<string, unknown>,
+  pendingOp: PendingOperation,
   userId: string,
 ): Promise<ExecutorResult> {
   let validated
   try {
-    validated = IgnoreTransactionParamsSchema.parse(params)
+    validated = IgnoreTransactionParamsSchema.parse(pendingOp.params)
   } catch (err) {
     if (err instanceof z.ZodError) {
       const issue = err.issues[0]
@@ -1288,6 +1303,15 @@ async function commitIgnoreTransaction(
         ignored: validated.ignored,
       },
       validated.transaction_ids,
+      userId,
+      pendingOp.actor_type === 'user'
+        ? undefined
+        : {
+            pending_operation_id: pendingOp.id,
+            user_id: pendingOp.user_id,
+            actor_type: pendingOp.actor_type,
+            actor_label: pendingOp.actor_label,
+          },
     )
     return {
       data: {
@@ -2789,11 +2813,11 @@ async function commitMarkInvoicePaid(
         return {
           error: alreadyBooked
             ? `Möjlig dubbelbokning: banktransaktionen som ser ut att vara betalningen för faktura ` +
-              `${invoice.invoice_number} är redan bokförd som en egen verifikation. Bokför inte betalningen ` +
+              `${invoiceDisplayNumber(invoice)} är redan bokförd som en egen verifikation. Bokför inte betalningen ` +
               `igen: rätta dubbelbokföringen i stället (vänd en av verifikationerna med storno och koppla underlaget ` +
               `till den som blir kvar). Kör om med allow_duplicate=true bara om det verkligen är en separat betalning.`
             : `Möjlig dubbelbetalning: en obokförd banktransaktion ser ut att vara betalningen för faktura ` +
-              `${invoice.invoice_number}. Matcha banktransaktionen mot fakturan (gnubok_match_transaction_to_invoice) ` +
+              `${invoiceDisplayNumber(invoice)}. Matcha banktransaktionen mot fakturan (gnubok_match_transaction_to_invoice) ` +
               `i stället för att bokföra en separat betalning. Om det verkligen rör sig om en annan betalning, ` +
               `kör om med allow_duplicate=true.`,
           status: 409,
@@ -4472,6 +4496,9 @@ async function commitRunYearEnd(
       },
     }
   } catch (err) {
+    // A year with nothing to close keeps its own code and sentence, as on Bokslut.
+    const nothing = nothingToCloseCode(err)
+    if (nothing) return { error: getErrorMessage(err), errorCode: nothing, status: 409 }
     return failUnlessBookkeepingError(err, 'Year-end failed', 400)
   }
 }
@@ -6337,10 +6364,14 @@ async function commitGenerateAgi(
         result.code === 'AGI_INCOMPLETE_DATA'
           ? ' Telefon och e-post sätts med gnubok_update_company_settings (sökbart via gnubok_search_tools) eller under Inställningar i webbappen; organisationsnummer ändras under Inställningar i webbappen.'
           : ''
+      // Without a message of its own: the sentence and the status behind the
+      // code, as the booking answers it, never the bare code as a 500.
+      const entry = getErrorEntry(result.code)
+      const said = detailMessage || !entry ? `AGI-generering misslyckades: ${result.code}${detailMessage ? `: ${detailMessage}` : ''}` : entry.message_sv
       return {
-        error: `AGI-generering misslyckades: ${result.code}${detailMessage ? `: ${detailMessage}` : ''}${hint}`,
+        error: said + hint,
         errorCode: result.code,
-        status: result.status ?? 500,
+        status: result.status ?? entry?.httpStatus ?? 500,
         ...(missingFields.length > 0 ? { data: { missing_fields: missingFields } } : {}),
       }
     }
@@ -7085,6 +7116,29 @@ async function commitBulkBookInboxItems(
   }
 }
 
+const UUID_IN_TEXT = UUID_RE.source.slice(1, -1) // without its anchors
+/** An id in a skip's sentence: bare, or first in brackets that list several. */
+const SKIPPED_ID = new RegExp(`\\s*\\(${UUID_IN_TEXT}[^)]*\\)|\\s+${UUID_IN_TEXT}`, 'gi')
+
+/** A read or a write that failed: a Swedish label, then the database's own text. */
+const FAILED_CALL = /^Kunde inte [^:]+: ([^]+)$/
+
+/** Why one pair was skipped, for a person: its own sentence, never the database's English. */
+function skipReason(message: string): string {
+  const reason = message.replace(SKIPPED_ID, '')
+  const own = FAILED_CALL.exec(reason)?.[1] ?? reason
+  return isSwedishUserMessage(own) ? sentence(reason) : 'Kopplingen stannade på ett tekniskt fel.'
+}
+
+/**
+ * Why an approval linked nothing, for the person who gave it: each reason
+ * once, without ids. The code is the refusal's own, and data.skipped holds
+ * every pair with its code, its ids and its full message for a client.
+ */
+function nothingLinked(skipped: SkippedPair[]): string {
+  return ['Ingen koppling kunde göras.', ...new Set(skipped.map((pair) => skipReason(pair.message)))].join(' ')
+}
+
 /**
  * reconciliation_match: link the staged pairs on one account through the
  * same service the page and the v1 API use. Every pair is re-validated at
@@ -7123,7 +7177,7 @@ async function commitReconciliationMatch(
   const settled = result.settled ?? []
   if (result.applied.length + settled.length === 0) {
     return {
-      error: `Ingen koppling kunde göras: ${result.skipped.map((s) => s.code).join(', ')}`,
+      error: nothingLinked(result.skipped),
       errorCode: result.skipped[0]?.code,
       status: 409,
       data: { account_key: accountKey, applied: result.applied, skipped: result.skipped },
@@ -7646,7 +7700,7 @@ async function commitPendingOperationInner(
         result = await commitRememberFact(supabase, userId, companyId, pendingOp.params)
         break
       case 'ignore_transaction':
-        result = await commitIgnoreTransaction(supabase, companyId, pendingOp.params, userId)
+        result = await commitIgnoreTransaction(supabase, companyId, pendingOp, userId)
         break
       case 'create_sales_order':
         result = await commitCreateSalesOrder(supabase, userId, companyId, pendingOp.params)

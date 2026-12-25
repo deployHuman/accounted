@@ -141,9 +141,9 @@ const GROUPS: Array<{ file: string; title: string; members: string[]; blurb: str
   {
     file: 'documents.md',
     title: 'Documents',
-    members: ['documents', 'inbox-items', 'signing-requests'],
+    members: ['documents', 'inbox-items', 'purchase-categories', 'signing-requests'],
     blurb:
-      'The WORM document archive (7-year legal retention: uploads are permanent) and inbox-item stamping. ' +
+      'The WORM document archive (7-year legal retention: uploads are permanent), inbox-item stamping and the purchase categories an inbox item can carry. ' +
       'Link every uploaded receipt/invoice document to its journal entry. ' +
       'Signing requests send an archived PDF for BankID signing; each signer signs in person, and the signed copy and evidence package land in the archive.',
   },
@@ -206,8 +206,8 @@ const GROUPS: Array<{ file: string; title: string; members: string[]; blurb: str
     title: 'Salary runs',
     members: ['salary-runs'],
     blurb:
-      'Swedish payroll runs: create -> calculate -> approve -> payment-file (pain.001 / LB) -> ' +
-      'mark-paid -> book -> generate-agi (arbetsgivardeklaration), with per-employee payslips, ' +
+      'Swedish payroll runs: create -> calculate -> approve -> payment-file (pain.001 / LB) or ' +
+      'payment-orders (draft bank payments, signed with BankID in Accounted) -> mark-paid -> book -> generate-agi (arbetsgivardeklaration), with per-employee payslips, ' +
       'draft-only line edits and :correct (rättelsekörning) for a booked run.',
   },
   {
@@ -282,7 +282,8 @@ const GROUPS: Array<{ file: string; title: string; members: string[]; blurb: str
       'changing, removing and ticking a task on one client company. And the hours the team works, ' +
       'as Tid in the app (/byra/time-entries, /byra/time-weeks): entries per person, day, client ' +
       'and activity, written in bulk under your own external_reference so a repeat adds nothing, ' +
-      'sums per person and week, and locking a week. Neither is bookkeeping or payroll: the ' +
+      'sums per person and week, locking a week, and the days worked without logging ' +
+      'hours (/byra/work-without-time). Neither is bookkeeping or payroll: the ' +
       'writes commit directly under tasks:write and time:write, with no approval. And what the ' +
       'clients pay for the hours, as Fakturera tid in the app: agreements per client ' +
       '(/byra-agreements), what is to be invoiced and invoice drafts of it (/byra-invoicing), on ' +

@@ -17,6 +17,13 @@ vi.mock('@/lib/rate-limits/inbox', () => ({ checkInboxUploadRateLimit: vi.fn() }
 vi.mock('@/lib/processing-history/append', () => ({ appendProcessingHistory: vi.fn().mockResolvedValue('event-id') }))
 vi.mock('@/lib/import/sie-mail-proposal', () => ({ proposeMailedSIEFile: vi.fn() }))
 vi.mock('@/extensions/general/invoice-inbox/lib/fetch-linked-document', () => ({ fetchLinkedDocument: vi.fn() }))
+// The real rendering, which one test makes fail.
+vi.mock('@/extensions/general/invoice-inbox/lib/email-body-underlag', async () => {
+  const actual = await vi.importActual<typeof import('@/extensions/general/invoice-inbox/lib/email-body-underlag')>(
+    '@/extensions/general/invoice-inbox/lib/email-body-underlag',
+  )
+  return { ...actual, renderEmailBodyUnderlag: vi.fn(actual.renderEmailBodyUnderlag) }
+})
 
 import { fileReceivedMail } from '@/extensions/general/invoice-inbox/lib/file-received-mail'
 import { invoiceInboxExtension } from '@/extensions/general/invoice-inbox'
@@ -24,6 +31,7 @@ import { uploadAndExtract } from '@/extensions/general/invoice-inbox/lib/upload-
 import { checkInboxUploadRateLimit } from '@/lib/rate-limits/inbox'
 import { appendProcessingHistory } from '@/lib/processing-history/append'
 import { fetchLinkedDocument } from '@/extensions/general/invoice-inbox/lib/fetch-linked-document'
+import { renderEmailBodyUnderlag } from '@/extensions/general/invoice-inbox/lib/email-body-underlag'
 import { isOutage } from '@/lib/errors/outage'
 import {
   FILE_RECEIVED_MAIL_SERVICE,
@@ -377,13 +385,85 @@ describe('fileReceivedMail as a mailbox door: every written value says mailbox',
     return new TextEncoder().encode(eml).buffer as ArrayBuffer
   }
 
-  it('writes the error row of a mail with nothing to file as the mailbox, with the door in channel_context', async () => {
+  it('leaves no row for a mail with nothing to file, and its history says so as the mailbox', async () => {
     const { client, payloads } = db()
-    await fileReceivedMail(client, input({ mail: mail({ text: null, attachments: [] }) }))
+    const result = await fileReceivedMail(client, input({ mail: mail({ text: null, attachments: [] }) }))
 
-    const [row] = payloads('invoice_inbox_items', 'insert') as Array<Record<string, unknown>>
-    expect(row).toMatchObject({ ...MAILBOX_ROW, status: 'error', resend_email_id: KEY, error_message: 'Email had no attachments' })
-    expect(historyEvents('InboundMailReceived')[0]).toMatchObject({ actor: { type: 'system', id: 'mailbox-reader' }, payload: { outcome: 'no_attachments' } })
+    expect(result).toMatchObject({ handedBack: false, filings: [{ processed: 0, reason: 'no_attachments' }] })
+    expect(payloads('invoice_inbox_items', 'insert')).toEqual([])
+    expect(historyEvents('InboundMailReceived')[0]).toMatchObject({
+      actor: { type: 'system', id: 'mailbox-reader' },
+      payload: { outcome: 'no_attachments', inbox_item_id: null, door: 'mailbox', mail_key: KEY },
+    })
+  })
+
+  it.each([
+    ['a Gmail reaction', 'text/vnd.google.email-reaction+json', 'reaction.json'],
+    ['a calendar invite', 'text/calendar', 'invite.ics'],
+    ['an AMP rendering of the mail', 'text/x-amp-html', 'amp.html'],
+  ])('leaves no row for a mail that carries only %s', async (_what, contentType, filename) => {
+    const machinery = part({ id: 'part-1', filename, contentType })
+    const { client, payloads } = db()
+    const result = await fileReceivedMail(client, input({ mail: mail({ text: 'Okej!', attachments: [machinery] }) }))
+
+    expect(result).toMatchObject({
+      filings: [{ processed: 0, reason: 'no_attachments', attachments: [{ id: 'part-1', outcome: 'ignored', reason: 'mail_part', mime: contentType }] }],
+    })
+    expect(payloads('invoice_inbox_items', 'insert')).toEqual([])
+    expect(machinery.download).not.toHaveBeenCalled()
+    expect(uploadAndExtract).not.toHaveBeenCalled()
+  })
+
+  it('leaves no row for a mail of signature images and a mail-client note', async () => {
+    const logo = part({ id: 'logo', filename: 'logo.png', contentType: 'image/png', contentDisposition: 'inline', contentId: '<logo@sender>', size: 2_000 })
+    const { client, payloads } = db()
+    const result = await fileReceivedMail(client, input({ mail: mail({ text: 'Skickat från min iPhone', attachments: [logo] }) }))
+
+    expect(result).toMatchObject({ filings: [{ processed: 0, reason: 'no_attachments', attachments: [{ id: 'logo', outcome: 'ignored', reason: 'signature_image' }] }] })
+    expect(payloads('invoice_inbox_items', 'insert')).toEqual([])
+  })
+
+  it('files the body of a booking whose only part is its calendar invite, and leaves no row for the invite', async () => {
+    const invite = part({ id: 'part-1', filename: 'bokning.ics', contentType: 'text/calendar' })
+    const { client, payloads } = db()
+    const result = await fileReceivedMail(client, input({ mail: mail({ subject: 'Bokningsbekräftelse', text: RECEIPT_TEXT, attachments: [invite] }) }))
+
+    expect(result).toMatchObject({ filings: [{ processed: 1, reason: 'email_body', inbox_item_id: ITEM }] })
+    expect(payloads('invoice_inbox_items', 'insert')).toEqual([])
+    expect(uploadAndExtract).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the mail\'s own row when its body is the receipt and fails to render beside a calendar invite', async () => {
+    vi.mocked(renderEmailBodyUnderlag).mockRejectedValueOnce(new Error('render failed'))
+    const invite = part({ id: 'part-1', filename: 'bokning.ics', contentType: 'text/calendar' })
+    const { client, payloads } = db()
+    const result = await fileReceivedMail(client, input({ mail: mail({ subject: 'Bokningsbekräftelse', text: RECEIPT_TEXT, attachments: [invite] }) }))
+
+    expect(result).toMatchObject({ filings: [{ processed: 0, reason: 'no_attachments' }] })
+    expect(payloads('invoice_inbox_items', 'insert')).toMatchObject([
+      { ...MAILBOX_ROW, status: 'error', email_body_text: RECEIPT_TEXT, error_message: 'Email had no attachments' },
+    ])
+    expect(payloads('invoice_inbox_items', 'insert')[0]).not.toHaveProperty('resend_attachment_id')
+  })
+
+  it('keeps the mail\'s own row when its body fails to render and it carries nothing else', async () => {
+    vi.mocked(renderEmailBodyUnderlag).mockRejectedValueOnce(new Error('render failed'))
+    const { client, payloads } = db()
+    await fileReceivedMail(client, input({ mail: mail({ subject: 'Ditt kvitto', text: RECEIPT_TEXT, attachments: [] }) }))
+
+    expect(payloads('invoice_inbox_items', 'insert')).toMatchObject([{ ...MAILBOX_ROW, status: 'error', email_body_text: RECEIPT_TEXT }])
+  })
+
+  it('keeps the rows of what is sent to the intake address on purpose: a lone reaction and a mail with nothing in it', async () => {
+    const reaction = part({ id: 'part-1', filename: 'reaction.json', contentType: 'text/vnd.google.email-reaction+json' })
+    const { client, payloads } = db()
+    await fileReceivedMail(client, input({ door: RESEND_DOOR, dedupeKey: 'em_1', mail: mail({ text: 'Okej!', attachments: [reaction] }) }))
+    await fileReceivedMail(client, input({ door: RESEND_DOOR, dedupeKey: 'em_2', mail: mail({ text: null, attachments: [] }) }))
+
+    expect(payloads('invoice_inbox_items', 'insert')).toMatchObject([
+      { status: 'error', resend_attachment_id: 'part-1', error_message: 'Avvisad: filtypen text/vnd.google.email-reaction+json stöds inte' },
+      { status: 'error', error_message: 'Email had no attachments' },
+    ])
   })
 
   it('writes the rejection row of a refused part as the mailbox', async () => {
@@ -466,7 +546,16 @@ describe('fileReceivedMail as a mailbox door: every written value says mailbox',
   it('names the mailbox on an SIE file it proposes', async () => {
     const { proposeMailedSIEFile } = await import('@/lib/import/sie-mail-proposal')
     vi.mocked(proposeMailedSIEFile).mockResolvedValue({ outcome: 'proposed', operationId: 'op-1' })
-    const sie = part({ id: 'sie-1', filename: 'kassa.se', contentType: 'application/octet-stream' })
+    const sie = part({
+      id: 'sie-1',
+      filename: 'kassa.se',
+      contentType: 'application/octet-stream',
+      download: vi.fn(async () => ({
+        filename: 'kassa.se',
+        contentType: 'application/octet-stream',
+        buffer: new TextEncoder().encode('#FLAGGA 0\n#SIETYP 4\n').buffer as ArrayBuffer,
+      })),
+    })
     const { client } = db()
     await fileReceivedMail(client, input({ mail: mail({ attachments: [sie] }) }))
 
@@ -481,6 +570,133 @@ describe('fileReceivedMail as a mailbox door: every written value says mailbox',
     const actors = vi.mocked(appendProcessingHistory).mock.calls.map(([event]) => event.actor)
     expect(actors.length).toBeGreaterThan(0)
     expect(new Set(actors.map((a) => JSON.stringify(a)))).toEqual(new Set([JSON.stringify({ type: 'system', id: 'mailbox-reader' })]))
+  })
+})
+
+describe('fileReceivedMail: a part its mail client could not name is what its bytes show', () => {
+  const PDF_BYTES = '%PDF-1.7 faktura 2619310'
+  const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d])
+
+  function unnamed(
+    overrides: Partial<ReceivedMailAttachment> & Pick<ReceivedMailAttachment, 'id'>,
+    bytes: string | Uint8Array,
+  ): ReceivedMailAttachment {
+    const buffer = (typeof bytes === 'string' ? new TextEncoder().encode(bytes) : bytes).buffer as ArrayBuffer
+    return part({
+      ...overrides,
+      download: vi.fn(async () => ({ filename: overrides.filename ?? 'bilaga-1', contentType: overrides.contentType ?? 'application/octet-stream', buffer })),
+    })
+  }
+
+  function filedTypes() {
+    return vi.mocked(uploadAndExtract).mock.calls.map(([, , , file]) => [file.name, file.type])
+  }
+
+  it('files a PDF sent as application/octet-stream with no extension as a PDF', async () => {
+    const pdf = unnamed({ id: 'part-1', filename: 'attachment-2._', contentType: 'application/octet-stream' }, PDF_BYTES)
+    const { client, payloads } = db()
+    const result = await fileReceivedMail(client, input({ mail: mail({ attachments: [pdf] }) }))
+
+    expect(result).toMatchObject({ filings: [{ processed: 1, attachments: [{ id: 'part-1', outcome: 'filed' }] }] })
+    expect(filedTypes()).toEqual([['attachment-2._', 'application/pdf']])
+    expect(payloads('invoice_inbox_items', 'insert')).toEqual([])
+  })
+
+  it('files a Faktura.pdf its mail client declared text/plain, alone and next to another PDF', async () => {
+    const declaredText = unnamed({ id: 'part-2', filename: 'Faktura_2619310_1.pdf', contentType: 'text/plain' }, PDF_BYTES)
+    const { client } = db()
+    await fileReceivedMail(client, input({ mail: mail({ attachments: [declaredText] }) }))
+    expect(filedTypes()).toEqual([['Faktura_2619310_1.pdf', 'application/pdf']])
+
+    vi.mocked(uploadAndExtract).mockClear()
+    // Next to another part it was read as the mail's text alternative and set aside without a row.
+    await fileReceivedMail(client, input({ dedupeKey: 'msg-2', mail: mail({ attachments: [part({ id: 'part-1' }), declaredText] }) }))
+    expect(filedTypes()).toEqual([
+      ['faktura.pdf', 'application/pdf'],
+      ['Faktura_2619310_1.pdf', 'application/pdf'],
+    ])
+  })
+
+  it("still sets aside a mail's plain-text alternative next to its PDF", async () => {
+    const text = unnamed({ id: 'part-2', filename: 'ATT00001.txt', contentType: 'text/plain' }, '%PDF- quoted in a note')
+    const { client } = db()
+    const result = await fileReceivedMail(client, input({ mail: mail({ attachments: [part({ id: 'part-1' }), text] }) }))
+
+    expect(result).toMatchObject({ filings: [{ attachments: expect.arrayContaining([{ id: 'part-2', outcome: 'ignored', reason: 'text_part', mime: 'text/plain' }]) }] })
+    expect(text.download).not.toHaveBeenCalled()
+    expect(filedTypes()).toEqual([['faktura.pdf', 'application/pdf']])
+  })
+
+  it('still refuses an unnamed part whose bytes are no document, with the type it was sent as', async () => {
+    const binary = unnamed({ id: 'part-1', filename: 'bilaga-1', contentType: 'application/octet-stream' }, 'PK\u0003\u0004 not a document')
+    const { client, payloads } = db()
+    await fileReceivedMail(client, input({ mail: mail({ attachments: [binary] }) }))
+
+    expect(uploadAndExtract).not.toHaveBeenCalled()
+    expect(payloads('invoice_inbox_items', 'insert')).toMatchObject([
+      { status: 'error', resend_attachment_id: 'part-1', error_message: 'Avvisad: filtypen application/octet-stream stöds inte' },
+    ])
+  })
+
+  it("sets aside a shop's small inline pictures sent as application/octet-stream and files the order mail by its body", async () => {
+    const pictures = [1, 2].map((n) =>
+      unnamed({ id: `part-${n}`, filename: `bilaga-${n}`, contentType: 'application/octet-stream', contentDisposition: 'inline', contentId: `<p${n}@shop>`, size: 3_000 }, PNG_BYTES),
+    )
+    const { client, payloads } = db()
+    const result = await fileReceivedMail(client, input({ mail: mail({ subject: 'Din beställning', text: RECEIPT_TEXT, attachments: pictures }) }))
+
+    expect(result).toMatchObject({
+      filings: [
+        {
+          processed: 1,
+          reason: 'email_body',
+          attachments: [
+            { id: 'part-1', outcome: 'ignored', reason: 'signature_image', mime: 'image/png' },
+            { id: 'part-2', outcome: 'ignored', reason: 'signature_image', mime: 'image/png' },
+          ],
+        },
+      ],
+    })
+    expect(payloads('invoice_inbox_items', 'insert')).toEqual([])
+    // Only the body is filed.
+    expect(uploadAndExtract).toHaveBeenCalledTimes(1)
+    expect(filedTypes()[0][1]).toBe('application/pdf')
+  })
+
+  it('files a photo sent as application/octet-stream as an attachment, as the image its bytes show', async () => {
+    const photo = unnamed({ id: 'part-1', filename: 'bilaga-1', contentType: 'application/octet-stream', contentDisposition: 'attachment', size: 900_000 }, PNG_BYTES)
+    const { client } = db()
+    await fileReceivedMail(client, input({ mail: mail({ attachments: [photo] }) }))
+
+    expect(filedTypes()).toEqual([['bilaga-1', 'image/png']])
+  })
+
+  it("reads a forwarded mail's unnamed part the same way", async () => {
+    const eml = [
+      'From: Leverantoren <no-reply@leverantor.example>',
+      'Subject: Er faktura 2002',
+      'MIME-Version: 1.0',
+      'Content-Type: multipart/mixed; boundary="OUTER"',
+      '',
+      '--OUTER',
+      'Content-Type: text/plain; charset=utf-8',
+      '',
+      'Se bifogad faktura',
+      '--OUTER',
+      'Content-Type: application/octet-stream',
+      'Content-Transfer-Encoding: base64',
+      'Content-Disposition: attachment',
+      '',
+      Buffer.from(PDF_BYTES).toString('base64'),
+      '--OUTER--',
+      '',
+    ].join('\r\n')
+    const forwarded = unnamed({ id: 'fwd-1', filename: 'vidarebefordrat.eml', contentType: 'message/rfc822' }, eml)
+    const { client } = db()
+    const result = await fileReceivedMail(client, input({ mail: mail({ attachments: [forwarded] }) }))
+
+    expect(result).toMatchObject({ filings: [{ attachments: expect.arrayContaining([{ id: 'fwd-1#0', outcome: 'filed', inbox_item_id: ITEM }]) }] })
+    expect(filedTypes()).toEqual([[expect.any(String), 'application/pdf']])
   })
 })
 

@@ -27,7 +27,7 @@ import { useToast } from '@/components/ui/use-toast'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
 import { useAgiSubmission } from '@/lib/hooks/use-agi-submission'
 import { usePaymentFileAccount } from '@/lib/hooks/use-payment-file-account'
-import { deriveAgiFilingState } from '@/lib/salary/agi-submission-state'
+import { agiFiledOutside, deriveAgiFilingState } from '@/lib/salary/agi-submission-state'
 import {
   buildPayslipZipReport,
   payslipEmployeeLabel,
@@ -38,6 +38,7 @@ import { downloadFile, saveBlobToDisk } from '@/lib/browser/download-file'
 import { failureDescription } from '@/lib/browser/action-failure'
 import { AGIPanel } from '@/components/salary/AGIPanel'
 import { AgiWorkplaceNotice } from '@/components/salary/AgiWorkplaceNotice'
+import { AgiMarkedFiled, MarkAgiFiled } from '@/components/salary/run/AgiFiledOutside'
 import { PaymentFilePanel } from '@/components/salary/PaymentFilePanel'
 import {
   hasPaymentToMakeAgain,
@@ -47,6 +48,8 @@ import {
 } from '@/components/salary/SalaryBankPaymentSection'
 import { TaxPaymentPanel } from '@/components/salary/TaxPaymentPanel'
 import { RunHeader } from '@/components/salary/run/RunHeader'
+import { RunEarlierPay } from '@/components/salary/run/RunEarlierPay'
+import { useEarlierPay } from '@/components/salary/run/use-earlier-pay'
 import { RunProgressBar } from '@/components/salary/run/RunProgressBar'
 import { RunEmployeesTable } from '@/components/salary/run/RunEmployeesTable'
 import { RunRdDeduction } from '@/components/salary/run/RunRdDeduction'
@@ -89,6 +92,7 @@ import {
 import { payslipsComeFirst } from '@/lib/salary/payslips/send-first'
 import { payslipSendSummary } from '@/lib/salary/payslips/send-summary'
 import { SALARY_BANK_PAYMENT_LIVE_STATUSES } from '@/lib/salary/payment/in-bank-payment'
+import type { AgiFilingMark } from '@/lib/deadlines/agi-period-filed'
 import type { SalaryRunEmployee } from '@/types'
 
 /** Anchor of the AGI section, the target of a booked run's header action. */
@@ -163,7 +167,8 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
   // The run's bank payments and whether the company can make them: they pick
   // the header's button (Betala via banken before any payment) and, while one
   // is live, keep the payment file away (it would pay the month twice).
-  const bankPayments = useSalaryBankPayments(id, !!run && ['approved', 'paid', 'booked'].includes(run.status))
+  const earlierPay = useEarlierPay(run)
+  const bankPayments = useSalaryBankPayments(id, !!run && ['approved', 'paid', 'booked'].includes(run.status), earlierPay)
   const inBankPayment = bankPayments.live.length > 0
   // A payment the server counts as paying the run (a draft does not): Ångra
   // betald is not offered while one exists, as the server refuses it then.
@@ -213,8 +218,14 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
     enabled: Boolean(run && run.status === 'booked' && run.agi_generated_at),
   })
 
+  // Reads of the run answer in any order: one begun before what the page
+  // already shows (a later read, or a mark just saved) is dropped.
+  const runReads = useRef({ begun: 0, shown: 0 })
+
   async function loadRun() {
+    const read = ++runReads.current.begun
     const res = await fetch(`/api/salary/runs/${id}`).catch(() => null) // unreachable: the !res branch below
+    if (read < runReads.current.shown) return
     if (!res) {
       // The request never reached the server: not "not found" either.
       setRunError(tCommon('load_error_hint'))
@@ -223,7 +234,11 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
     if (res.ok) {
       setRunError(null)
       const { data } = await res.json()
+      if (read < runReads.current.shown) return
+      runReads.current.shown = read
       setRun(data)
+      // What a correction leaves to pay follows its salaries and its payment file.
+      void earlierPay.reload()
       if (data?.status === 'draft') {
         void fetch('/api/expense-claims?status=registered')
           .then(async (claimsRes) => (claimsRes.ok ? claimsRes.json() : null))
@@ -255,6 +270,14 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
     } else {
       setRunError(null)
     }
+  }
+
+  // The mark as saved shows at once, as a status change does: a reload that
+  // fails must not leave the page saying the opposite of what was saved.
+  async function showAgiFilingMark(saved: AgiFilingMark | null) {
+    runReads.current.shown = ++runReads.current.begun
+    setRun((prev) => (prev ? { ...prev, agi_filing_mark: saved } : prev))
+    await loadRun()
   }
 
   // Company settings from the session cache (lib/reference-data): applied
@@ -588,6 +611,8 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
         description: getErrorMessage(result, { context: 'salary', statusCode: res.status }),
         variant: 'destructive',
       })
+      // Corrected by somebody else meanwhile: the page then links to the correction.
+      await loadRun()
     } catch (err) {
       toast({
         title: t('toast_correction_failed'),
@@ -1062,6 +1087,9 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
   // Real AGI filing state: run-row timestamps + the extension's submission
   // record. Falls back gracefully when the extension is unavailable.
   const agiState = deriveAgiFilingState(run, agiSubmission)
+  // Filed on skatteverket.se or from another system: the month's mark says so.
+  const filedOutside = agiFiledOutside(agiState, run.agi_filing_mark)
+  const agiFiled = agiState === 'signed' || filedOutside === 'marked'
 
   // Advancing a draft to review. For a nollkörning confirm first: an empty
   // declaration is filed to Skatteverket, which should be deliberate.
@@ -1202,14 +1230,14 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
   // are on and none is live yet: the header's button, the payment file folded
   // under the section as the other way. Markera som betald moves to the menu.
   // A booked run may not have paid out yet either (booked before payday), nor
-  // one marked paid whose payment ended at the bank unpaid: the section offers
-  // it there, and the dialog asks the person to confirm the pay has not left
-  // another way.
+  // one marked paid whose payment ended at the bank unpaid, its own or that of
+  // a run it corrects: the section offers it there, and the dialog asks the
+  // person to confirm the pay has not left another way.
   const endedAtBank = bankPayments.orders?.filter((order) => order.ended_at_bank) ?? null
   const canPayViaBank =
     canWrite &&
     bankPayments.available === true &&
-    (run.status === 'approved' || run.status === 'booked' || (run.status === 'paid' && hasPaymentToMakeAgain({ orders: endedAtBank, live: bankPayments.live }))) &&
+    (run.status === 'approved' || run.status === 'booked' || (run.status === 'paid' && hasPaymentToMakeAgain({ ...bankPayments, orders: endedAtBank, earlierToPay: earlierPay.toPayAgain ?? [] }))) &&
     !noPayout
   // Until both answers are in, the way to pay is unknown: no pay button and no
   // payment panels yet, rather than the file first and then folded away.
@@ -1256,12 +1284,15 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
   // after which the run is paid by itself, booked and declared; and the day
   // the period's tax must be on the skattekonto (getAgiPaymentDueDate). Not
   // while one waits for a signature, for the bank pays out nothing unsigned,
-  // nor while one is to be made again, for the run is not paid without it.
+  // nor while one is to be made again, or an earlier salary waits for an answer
+  // or for what is left of it (RunEarlierPay), for the run is not paid without
+  // them.
   const bankPayoutDate =
     run.status === 'approved' &&
     inBankPayment &&
     bankPayments.live.every((order) => order.status === 'accepted' || order.status === 'executed') &&
-    !hasPaymentToMakeAgain(bankPayments)
+    !hasPaymentToMakeAgain(bankPayments) &&
+    !earlierPay.unsettled
       ? (bankPayments.live
           .map((order) => order.requested_execution_date)
           .filter(Boolean)
@@ -1308,7 +1339,7 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
           ? sendPayslipsStep ?? payStep
           : run.status === 'paid'
             ? { key: 'book', label: t('action_book'), onClick: handleBook }
-            : run.status === 'booked' && agiState !== 'signed'
+            : run.status === 'booked' && !agiFiled
               ? { key: 'agi', label: t('action_submit_agi'), onClick: scrollToAgi }
               : null
   // Beside Skicka lönebesked, the pay as the bar's second button: it is open
@@ -1392,19 +1423,32 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
           lives in the header's ⋯ menu. The anchor of the header's "Lämna in
           AGI"; scroll-mt clears the sticky top bar. */}
       <div id={AGI_SECTION_ID} className="scroll-mt-24">
-        {/* Who the individuppgifter leave arbetsplatsens adress out for (fält 245, 246): a warning only. */}
-        <AgiWorkplaceNotice employeeIds={employees.map((sre) => sre.employee_id)} />
-        <AGIPanel
-          salaryRunId={id}
-          arbetsgivare={run.arbetsgivare ?? ''}
-          period={formatAgiPeriodCompact(agiReportingPeriod(run))}
-          agiGeneratedAt={run.agi_generated_at}
-          agiSubmittedAt={run.agi_submitted_at}
-          submission={agiSubmission}
-          onRefreshSubmission={refreshAgiSubmission}
-          readOnly={!canWrite}
-          onChange={loadRun}
-        />
+        {filedOutside === 'marked' && run.agi_filing_mark ? (
+          <AgiMarkedFiled mark={run.agi_filing_mark} readOnly={!canWrite} onChanged={showAgiFilingMark} />
+        ) : (
+          <>
+            {/* Who the individuppgifter leave arbetsplatsens adress out for (fält 245, 246): a warning only. */}
+            <AgiWorkplaceNotice employeeIds={employees.map((sre) => sre.employee_id)} />
+            <AGIPanel
+              salaryRunId={id}
+              arbetsgivare={run.arbetsgivare ?? ''}
+              period={formatAgiPeriodCompact(agiReportingPeriod(run))}
+              agiGeneratedAt={run.agi_generated_at}
+              agiSubmittedAt={run.agi_submitted_at}
+              submission={agiSubmission}
+              onRefreshSubmission={refreshAgiSubmission}
+              readOnly={!canWrite}
+              onChange={loadRun}
+            />
+            {filedOutside === 'offer' && run.agi_filing_mark && canWrite && (
+              <MarkAgiFiled
+                mark={run.agi_filing_mark}
+                period={formatAgiPeriodDashed(agiReportingPeriod(run))}
+                onChanged={showAgiFilingMark}
+              />
+            )}
+          </>
+        )}
       </div>
       {run.agi_generated_at && (
         taxPaymentLoading ? (
@@ -1497,7 +1541,18 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
 
       {/* The month's steps as a flat rail: where the run stands and what the
           stage means. Actions live in the header. */}
-      <RunProgressBar run={run} isCalculated={isCalculated} agiState={agiState} payslipsFirst={payslipsFirst} />
+      <RunProgressBar run={run} isCalculated={isCalculated} agiState={agiState} agiFiled={agiFiled} payslipsFirst={payslipsFirst} />
+
+      {/* A correction is paid by what the runs before it paid: asked here when
+          their bank payments do not say. */}
+      <RunEarlierPay
+        earlier={earlierPay}
+        canWrite={canWrite}
+        onAnswered={() => {
+          bankPayments.reload()
+          loadRun()
+        }}
+      />
 
       {/* The step the run is in comes first, right under the rail: paying an
           approved run, the AGI and the tax payment of a booked one. Paid, the

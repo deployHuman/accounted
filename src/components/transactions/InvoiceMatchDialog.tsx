@@ -28,6 +28,7 @@ import {
 } from '@/lib/bookkeeping/matchable-statuses'
 import type { LineDimensions } from '@/components/bookkeeping/payment-line-dimensions'
 import type { PaymentLinePayload, PaymentPreviewLine } from '@/components/bookkeeping/payment-preview-lines'
+import { invoiceNumberOf } from '@/lib/bookkeeping/invoice-number'
 import { ORE_ROUNDING_ACCOUNT, parseDecimalInput } from '@/lib/money'
 import { PAYMENT_FEE_ACCOUNT } from '@/lib/bookkeeping/payment-fee'
 import { BankHeldPaymentNotes, useBankHeldPaymentWarnings } from '@/components/payments/BankHeldPaymentNotes'
@@ -329,6 +330,8 @@ export default function InvoiceMatchDialog({
     setFeeAccount(null)
     stopEditing()
   }, [transactionId, invoiceId, stopEditing])
+  // Rows edited for one account are not the next one's.
+  useEffect(() => stopEditing(), [overpaymentAccount, feeAccount, stopEditing])
 
   useEffect(() => {
     if (!open || !transactionId || targetBlocked) {
@@ -506,6 +509,14 @@ export default function InvoiceMatchDialog({
   // fee; unplaced while the match books nothing without it.
   const customerFee = isCustomerInvoice ? (preview?.payment_fee ?? null) : null
   const feeUnplaced = !!customerFee && customerFee.required && !customerFee.account
+  // The excess or the fee books only once the preview shows the person's
+  // choice: until it has answered, `preview` still holds the choice before it,
+  // and that is the account a match would send. Holds for every button that
+  // books, "Skapa ny verifikation ändå" included.
+  const choiceUnsettled =
+    (!!customerOverpayment &&
+      (!customerOverpayment.account || customerOverpayment.account !== overpaymentAccount)) ||
+    (!!customerFee && (feeUnplaced || (customerFee.account ?? null) !== feeAccount))
 
   const matchTitle = isSupplierInvoice ? t('title_supplier') : t('title_customer')
 
@@ -636,13 +647,7 @@ export default function InvoiceMatchDialog({
     // relaxes the guard in the defense-in-depth branch of
     // isInvoiceBookingRateMissing.)
     (invoiceRateMissing && !(editor.isEdited && editor.validation.isValid)) ||
-    // A customer overpayment books only on the account the user picked, and
-    // only once the preview shows that account's rows.
-    (!!customerOverpayment &&
-      (!customerOverpayment.account || customerOverpayment.account !== overpaymentAccount)) ||
-    // The fee books only once the preview shows the user's choice, and a
-    // required one only once it is named.
-    (!!customerFee && (feeUnplaced || (customerFee.account ?? null) !== feeAccount))
+    choiceUnsettled
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -813,7 +818,9 @@ export default function InvoiceMatchDialog({
                         })
                       }
                       // Edited rows that do not balance are not sent: the server would book its own.
-                      disabled={isConfirming || isDismissing || rateUnsettled || !editor.validation.isValid}
+                      disabled={
+                        isConfirming || isDismissing || rateUnsettled || choiceUnsettled || !editor.validation.isValid
+                      }
                     >
                       {t('create_new_anyway')}
                     </Button>
@@ -866,7 +873,7 @@ export default function InvoiceMatchDialog({
                 <div className="min-w-0">
                   <div className="text-[12px] font-medium leading-4 text-muted-foreground">{t('invoice_label')}</div>
                   <div className="mt-1 truncate text-[15px] font-medium leading-7 text-strong">
-                    {t('invoice_number', { number: transaction.potential_invoice!.invoice_number ?? '' })}
+                    {t('invoice_number', { number: invoiceNumberOf(transaction.potential_invoice!) ?? '' })}
                     {' · '}
                     {transaction.potential_invoice!.customer?.name || t('unknown_customer')}
                   </div>
@@ -1158,8 +1165,8 @@ export default function InvoiceMatchDialog({
             {!targetBlocked && (preview || (previewFailure && !invoiceRateMissing)) && (
               <PaymentPreviewLinesCard
                 editor={editor}
-                lines={preview && !overpaymentUnplaced && !feeUnplaced && !rateUnsettled ? preview.lines : null}
-                canEdit={!!preview && !overpaymentUnplaced && !feeUnplaced && !rateUnsettled}
+                lines={preview && !choiceUnsettled && !rateUnsettled ? preview.lines : null}
+                canEdit={!!preview && !choiceUnsettled && !rateUnsettled}
                 disabled={isConfirming}
               >
                 {/* Prefer the route's own structured message (resolved
@@ -1170,10 +1177,11 @@ export default function InvoiceMatchDialog({
                 {previewFailure && !preview && previewFailure.registrationFirst && (
                   <p className="text-[13px] text-muted-foreground">{t('registration_first_refused')}</p>
                 )}
-                {previewFailure && (!preview || rateUnsettled) && (
+                {previewFailure && (!preview || rateUnsettled || choiceUnsettled) && (
                   <p className="text-[13px] text-muted-foreground">
-                    {previewFailure.message ?? t(rateUnsettled ? 'fx_manual_rate_failed' : 'booking_unavailable')}
-                    {rateUnsettled && !previewFailure.message && (
+                    {previewFailure.message ?? t(preview ? 'fx_manual_rate_failed' : 'booking_unavailable')}
+                    {/* A choice may be the only one there is: it can be asked for again. */}
+                    {preview && (choiceUnsettled || !previewFailure.message) && (
                       <>
                         {' '}
                         <button type="button" className={ATTN_ACTION_CLASS} onClick={() => setAskedAgain((n) => n + 1)}>
@@ -1186,10 +1194,10 @@ export default function InvoiceMatchDialog({
                 {rateUnsettled && !previewFailure && (
                   <p className="text-[13px] text-muted-foreground">{t('fx_manual_rate_first')}</p>
                 )}
-                {overpaymentUnplaced && (
+                {overpaymentUnplaced && !previewFailure && (
                   <p className="text-[13px] text-muted-foreground">{t('customer_overpayment_choose_first')}</p>
                 )}
-                {feeUnplaced && (
+                {feeUnplaced && !previewFailure && (
                   <p className="text-[13px] text-muted-foreground">{t('payment_fee_choose_first')}</p>
                 )}
               </PaymentPreviewLinesCard>

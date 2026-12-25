@@ -3133,6 +3133,114 @@ Example response `200`:
 
 ---
 
+### `GET /api/v1/companies/{companyId}/fiscal-periods/{id}/accruals-proposal`
+
+**The year-end accruals Accounted proposes for a fiscal period, with the lines to book.**
+`scope:reports:read · risk:low · idempotent`
+
+Computes what the closing of the period needs in accruals and answers one proposal per kind, each with balanced verifikat lines. Today there is one kind: vacation_liability_change, the change of the vacation liability (2920) with its social fees (2940), from the employees' vacation days and pay in Accounted against what stands on 2920. notices says, in Swedish, why something was looked at and not proposed, so an empty list is never read as nothing to do. Books nothing.
+
+**Use when:** Preparing the closing of a fiscal year for a company whose payroll runs in Accounted, before POST /fiscal-periods/{id}/year-end.
+**Do not use for:** Spreading one cost or income over months (POST /accrual-schedules), or finding invoices that should be spread: this answers the vacation liability only.
+
+**Pitfalls:**
+- The proposal is for period_end, the last day of the fiscal year, not for a month.
+- To book one, create a draft of its lines with POST /journal-entries dated period_end, then post it with POST /journal-entries/{id}/commit. A draft changes nothing here: only once it is posted does 2920 hold the liability and the proposal is gone.
+- reverses_on null means that the verifikat is not to be reversed next year; the vacation liability never is.
+- A company with a balance on 2920 and no employees in Accounted gets a notice and no proposal: its payroll runs elsewhere.
+- warnings are for the person who approves the booking, in Swedish. They count employees and never name them: the liability of each is on GET /reports/vacation-liability (payroll:read).
+
+| Parameter | In | Type | Required | Notes |
+|---|---|---|---|---|
+| `companyId` | path | `string` | yes |  |
+| `id` | path | `string` | yes |  |
+
+Response `200`:
+```ts
+{
+  data: {
+    fiscal_period: { fiscal_period_id: string, name: string, period_start: string, period_end: string },
+    proposals: { kind: string, label: string, description: string, amount: number, lines: { account_number: string, debit_amount: number, credit_amount: number, line_description?: string }[], reverses_on: string | null, warnings: string[], computation?: Record<string, unknown> }[],
+    notices: string[]
+  },
+  meta: {
+    request_id: string,
+    api_version: string,
+    next_cursor?: string | null,
+    audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
+    partial_expansions?: string[],
+    coverage?: Record<string, unknown>
+  }
+}
+```
+
+Example response `200`:
+```json
+{
+  "data": {
+    "fiscal_period": {
+      "fiscal_period_id": "7c2b…",
+      "name": "Räkenskapsår 2026",
+      "period_start": "2026-01-01",
+      "period_end": "2026-12-31"
+    },
+    "proposals": [
+      {
+        "kind": "vacation_liability_change",
+        "label": "Ökning av semesterlöneskuld (10000 kr + avgifter)",
+        "description": "Justering av 2920 mot 7290 plus 31,42 % sociala avgifter på 2940 mot 7519. Saldot på 2920 rullas vidare till nästa år (ingen vändning).",
+        "amount": 13142,
+        "lines": [
+          {
+            "account_number": "7290",
+            "debit_amount": 10000,
+            "credit_amount": 0,
+            "line_description": "Förändring av semesterlöneskuld"
+          },
+          {
+            "account_number": "2920",
+            "debit_amount": 0,
+            "credit_amount": 10000,
+            "line_description": "Upplupna semesterlöner"
+          },
+          {
+            "account_number": "7519",
+            "debit_amount": 3142,
+            "credit_amount": 0,
+            "line_description": "Sociala avgifter på upplupen semester (31,42 %)"
+          },
+          {
+            "account_number": "2940",
+            "debit_amount": 0,
+            "credit_amount": 3142,
+            "line_description": "Upplupna sociala avgifter på semester"
+          }
+        ],
+        "reverses_on": null,
+        "warnings": [],
+        "computation": {
+          "current_2920": 20000,
+          "closing_target": 30000,
+          "delta": 10000,
+          "avgifter_rate": 0.3142,
+          "avgifter_delta": 3142,
+          "employee_rows": 2,
+          "vacation_year_start": "2026-04-01"
+        }
+      }
+    ],
+    "notices": []
+  },
+  "meta": {
+    "request_id": "req_…",
+    "api_version": "2026-05-12"
+  }
+}
+```
+
+---
+
 ### `PATCH /api/v1/companies/{companyId}/fiscal-periods/{id}/arsredovisning/compliance`
 
 **Answer the årsredovisning compliance questions and record the confirmations.**
@@ -3366,7 +3474,7 @@ Saves the narrative overrides for a räkenskapsår's årsredovisning, as the das
 - Registered at Bolagsverket: 409 ARSREDOVISNING_REGISTERED.
 - Saving clears narrative_confirmed: confirm again with PATCH .../compliance {"narrative_confirmed": true}.
 - A disclosure_answers key must be a requirement id of the K3 disclosure matrix (for example not.handelser_efter_balansdagen); an unknown id is 400 VALIDATION_ERROR.
-- A K2 year reads one disclosure answer: not.lan_ledande (lån till ledande befattningshavare, ÅRL 5 kap. 18 §), whose text prints as its own note when applies is true; applies true without text is an error that keeps the document from being frozen. A K2 year does not use the other disclosure_answers.
+- A K2 year reads two disclosure answers. not.lan_ledande (lån till ledande befattningshavare, ÅRL 5 kap. 18 §): its text prints as its own note when applies is true; applies true without text is an error that keeps the document from being frozen. not.uppskrivningsfond (ÅRL 5 kap. 11 §): asked for when the uppskrivningsfond (2085) changed during the year, as the error AR-NOTE-REVALUATION-RESERVE says, and the document cannot be frozen without its text; the note itself prints the amounts of the fund from the books. A K2 year does not use the other disclosure_answers.
 - A K2 year takes no note of its own and no rewritten note text: its notes are the ones the K2 form defines, which the iXBRL filing is built from, and note_overrides is read only for a K3 year (stored for a K2 year, it prints nowhere). What a K2 note cannot hold goes in the förvaltningsberättelse: description or important_events.
 - fixed_asset_note_rows: amounts are positive as the taxonomy names the row, so an omräkningsdifferens that lowers anskaffningsvärden is negative and one that lowers accumulated avskrivningar or nedskrivningar is positive. Every stated row must be booked: an impairment.* row is taken out of what the post's write-down accounts moved beyond the register, an omräkningsdifferens is what its anskaffnings- or avskrivningskonton moved beyond it. Each post with stated rows must tie to its books at the end of the year and at its start, or the document cannot be frozen. Anskaffningsvärden and avskrivningar that came by rörelseförvärv, fusion or omklassificering are not stated: set acquisition_type on the asset. The post BalanseradeUtgifterUtvecklingsarbetenLiknandeArbeten (1010-1019) exists only in a K3 year: stated on it for a K2 year, 400 VALIDATION_ERROR.
 - fixed_asset_note_rows revaluation.* rows (uppskrivningar) are for a K3 year only, 400 VALIDATION_ERROR for a K2 year, and not for Goodwill. Positive amounts: revaluation.arets raises the uppskrivningar; revaluation.avskrivningar, revaluation.nedskrivningar and revaluation.forsaljningar lower them; revaluation.fusion, revaluation.omklassificeringar and revaluation.omrakningsdifferenser raise them, or lower them when negative. They must be booked on the post's own accounts, not on its write-down accounts. They carry into the later years' opening balances; revaluation.ingaende states, once, uppskrivningar at the start of the year that no earlier year states.

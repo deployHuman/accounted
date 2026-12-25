@@ -5,6 +5,8 @@ import type { ScopeFreeLinkBasis } from '@/lib/links/link-basis'
 import { eventBus } from '@/lib/events'
 import { createLogger } from '@/lib/logger'
 import { roundOre } from '@/lib/money'
+import { fetchAllRows } from '@/lib/supabase/fetch-all'
+import { readInSlices } from '@/lib/supabase/read-in-slices'
 import { lineBalance, storedLineValues } from './line-balance'
 import { withBankLegCurrency } from './bank-booking-context'
 import { isCashAccountBusy, retryWhileCashAccountBusy } from './cash-account-busy'
@@ -1071,6 +1073,13 @@ export async function detachDraftFromSource(
  * points at, and the next run would book the month again. A draft of a month
  * end's currency revaluation or its återföring is refused the same way: the
  * pair is posted only together, by commitMonthlyCurrencyRevaluation.
+ *
+ * A commit whose answer was lost is asked for what it did (postedOrThrow): a
+ * draft that stands posted is answered as posted. Told that it failed, a
+ * person books it again. Only an entry that was read as a draft here: one that
+ * was posted before is refused as it was. So is a commit the database refused
+ * itself (a RAISE, P0001): this call posted nothing, and a draft that is gone
+ * was posted by another call, which has the answer and announced it.
  */
 export async function commitEntry(
   supabase: SupabaseClient,
@@ -1101,7 +1110,14 @@ export async function commitEntry(
   if (sourceType === 'currency_revaluation' && (await isMonthEndRevaluationDraft(supabase, companyId, entryId))) {
     throw new MonthlyRevaluationPostedInPairError(entryId)
   }
-  return postDraftEntry(supabase, companyId, userId, entryId, commitMethod, rubricVersion, header as JournalEntry)
+  const draft = header as JournalEntry
+  try {
+    return await postDraftEntry(supabase, companyId, userId, entryId, commitMethod, rubricVersion, draft)
+  } catch (commitError) {
+    const refused = commitError instanceof BookkeepingDatabaseError && commitError.pgCode === 'P0001'
+    if (draft.status !== 'draft' || refused) throw commitError
+    return postedOrThrow(supabase, companyId, userId, draft, commitError)
+  }
 }
 
 /**
@@ -1939,10 +1955,12 @@ async function reloadCommittedSqlEntry(
 
 /**
  * The verifikat a failed commit posted after all, reloaded and announced, or
- * null when it did not post. A commit's answer can be lost after the database
- * committed (a dropped connection, a timeout on the way back). The draft is
- * the call's own, so a posted one is its verifikat: answered as any commit,
- * never as a failure its caller would undo or book again (commit-recovery.ts).
+ * null when it is not posted (a commit the database is still working on reads
+ * as not posted). A commit's answer can be lost after the database committed
+ * (a dropped connection, a timeout on the way back). The draft is
+ * the call's own, or was read as a draft by it, so a posted one is its
+ * verifikat: answered as any commit, never as a failure its caller would undo
+ * or book again (commit-recovery.ts).
  */
 async function entryPostedDespiteError(
   supabase: SupabaseClient,
@@ -1975,6 +1993,30 @@ async function entryPostedDespiteError(
     ...context,
     standIn: { ...draft, status: 'posted', voucher_series: posted.voucher_series, voucher_number: posted.voucher_number },
   })
+}
+
+/**
+ * What postDraftEntry's error comes to: the verifikat, when the commit posted
+ * the draft after all (entryPostedDespiteError), or else the error itself. An
+ * error from before the commit is thrown as it is.
+ */
+async function postedOrThrow(
+  supabase: SupabaseClient,
+  companyId: string,
+  userId: string,
+  draft: JournalEntry,
+  commitError: unknown,
+): Promise<JournalEntry> {
+  const posted =
+    commitError instanceof BookkeepingDatabaseError && commitError.operation === 'commit_entry'
+      ? await entryPostedDespiteError(supabase, companyId, userId, draft, commitError, {
+          operation: 'commit_entry',
+          fetchOperation: 'fetch_committed_entry',
+          what: 'journal entry',
+        })
+      : null
+  if (posted) return posted
+  throw commitError
 }
 
 export interface AssetValueAdjustmentInput {
@@ -2618,16 +2660,7 @@ export async function createJournalEntry(
         entityId: draft.id,
       })
     }
-    const posted =
-      commitError instanceof BookkeepingDatabaseError && commitError.operation === 'commit_entry'
-        ? await entryPostedDespiteError(supabase, companyId, userId, draft, commitError, {
-            operation: 'commit_entry',
-            fetchOperation: 'fetch_committed_entry',
-            what: 'journal entry',
-          })
-        : null
-    if (posted) return posted
-    throw commitError
+    return postedOrThrow(supabase, companyId, userId, draft, commitError)
   }
 }
 
@@ -3458,22 +3491,32 @@ export async function releaseBankRowsOfReversedEntry(
     if (junctionDeleteError) {
       log.error('failed to delete voucher links of reversed entry', junctionDeleteError, { entryId })
     } else {
-      const { data: remainingRows, error: remainingError } = await supabase
-        .from('transaction_voucher_links')
-        .select('transaction_id, role, allocated_amount')
-        .eq('company_id', companyId)
-        .in('transaction_id', junctionTxIds)
+      // Sliced and paged: one row may hold more links than one answer does
+      // (MAX_BANK_ROW_VOUCHER_LINKS), and a link left out of this read would
+      // release a row, or drop a split, that is still whole.
+      const { data: remainingRows, error: remainingError } = await readInSlices<{
+        transaction_id: string
+        role?: string | null
+        allocated_amount?: number | string | null
+      }>(junctionTxIds, async (slice) => ({
+        data: await fetchAllRows(({ from, to }) =>
+          supabase
+            .from('transaction_voucher_links')
+            .select('transaction_id, role, allocated_amount')
+            .eq('company_id', companyId)
+            .in('transaction_id', slice)
+            .order('id')
+            .range(from, to),
+        ),
+        error: null,
+      }))
       if (remainingError) {
         log.error('failed to read remaining voucher links after storno', remainingError, {
           entryId,
         })
       } else {
         const remainingByTx = new Map<string, Array<{ role: string; allocated_amount: number }>>()
-        for (const row of (remainingRows ?? []) as Array<{
-          transaction_id: string
-          role?: string | null
-          allocated_amount?: number | string | null
-        }>) {
+        for (const row of remainingRows) {
           const rows = remainingByTx.get(row.transaction_id) ?? []
           rows.push({ role: row.role ?? 'bank_line', allocated_amount: Number(row.allocated_amount ?? 0) })
           remainingByTx.set(row.transaction_id, rows)
@@ -3515,6 +3558,7 @@ export async function releaseBankRowsOfReversedEntry(
             }
           }
         }
+        let slicesDropped = true
         if (partialSplitIds.length > 0) {
           const { error: partialDeleteError } = await supabase
             .from('transaction_voucher_links')
@@ -3522,13 +3566,17 @@ export async function releaseBankRowsOfReversedEntry(
             .eq('company_id', companyId)
             .in('transaction_id', partialSplitIds)
           if (partialDeleteError) {
+            // The slices are all still there, so their rows are not released:
+            // a cleared row that holds links reads as booked from itself
+            // (isUnlinkableBankLink) and could never be unlinked.
+            slicesDropped = false
             log.error('failed to drop the surviving slices of a split transaction after storno', partialDeleteError, {
               entryId,
             })
           }
         }
         const stillAnchored = new Set(
-          [...remainingByTx.keys()].filter((id) => !partialSplitIds.includes(id)),
+          [...remainingByTx.keys()].filter((id) => !slicesDropped || !partialSplitIds.includes(id)),
         )
         const releaseIds = junctionTxIds.filter((id) => !stillAnchored.has(id))
         if (releaseIds.length > 0) {
@@ -3550,14 +3598,11 @@ export async function releaseBankRowsOfReversedEntry(
 }
 
 /**
- * Create a reversal entry for an existing journal entry
- * Sets reversed_by_id/reverses_id links for compliance tracking
- *
- * The reversal is posted through commit_journal_entry
- * (commitStornoOrCorrectionDraft), so it records the actor of the
- * surrounding runWithActor scope like any other commit.
+ * Every refusal of a storno that reads no more than the books, and what
+ * reverseEntry posts from. reverseEntry starts here; a door that stages a
+ * storno asks it first, so nobody approves what this refuses. Writes nothing.
  */
-export async function reverseEntry(
+export async function prepareReversal(
   supabase: SupabaseClient,
   companyId: string,
   userId: string,
@@ -3620,7 +3665,7 @@ export async function reverseEntry(
      */
     businessEvent?: BusinessEventLink
   }
-): Promise<JournalEntry> {
+) {
 
   // Fetch original entry with lines
   const { data: found, error } = await supabase
@@ -3811,6 +3856,40 @@ export async function reverseEntry(
     if (hook.beforeReversal) await hook.beforeReversal(reversalHookContext)
   }
 
+  // The storno is numbered in the original's series and booked into the
+  // original's fiscal year, so its date must lie inside that year and the year
+  // must be open (BFL 5 kap 5 §, BFNAR 2013:2 p. 2.17-2.18). Checked before
+  // anything is written: the period-lock trigger only refused the insert.
+  // Also refused when a posted storno already reverses the original.
+  const { date: entryDate } = await assertStornoTarget(supabase, companyId, original, reversalDate)
+
+  return { original, entryDate, monthEndHalf, reversalHooks, reversalHookContext }
+}
+
+/**
+ * Create a reversal entry for an existing journal entry
+ * Sets reversed_by_id/reverses_id links for compliance tracking
+ *
+ * The reversal is posted through commit_journal_entry
+ * (commitStornoOrCorrectionDraft), so it records the actor of the
+ * surrounding runWithActor scope like any other commit.
+ */
+export async function reverseEntry(
+  supabase: SupabaseClient,
+  companyId: string,
+  userId: string,
+  entryId: string,
+  reversalDate?: string,
+  options?: Parameters<typeof prepareReversal>[5]
+): Promise<JournalEntry> {
+  const { original, entryDate, monthEndHalf, reversalHooks, reversalHookContext } = await prepareReversal(
+    supabase,
+    companyId,
+    userId,
+    entryId,
+    reversalDate,
+    options,
+  )
   const lines = (original.lines as JournalEntryLine[]) || []
 
   // Create reversed lines (buildStornoLines: the opposite side, swapped on
@@ -3828,13 +3907,6 @@ export async function reverseEntry(
     cost_center: line.cost_center || undefined,
     project: line.project || undefined,
   }))
-
-  // The storno is numbered in the original's series and booked into the
-  // original's fiscal year, so its date must lie inside that year and the year
-  // must be open (BFL 5 kap 5 §, BFNAR 2013:2 p. 2.17-2.18). Checked before
-  // anything is written: the period-lock trigger only refused the insert.
-  // Also refused when a posted storno already reverses the original.
-  const { date: entryDate } = await assertStornoTarget(supabase, companyId, original, reversalDate)
 
   // Resolve account IDs: include inactive rows. The accounts on the
   // original committed entry were active at commit time; if the user has

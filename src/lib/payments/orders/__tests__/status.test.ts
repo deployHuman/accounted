@@ -2,8 +2,10 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
+  BANK_ENDED_PROVIDER_STATUSES,
   countsAsUsedBankPayment,
   canMovePaymentOrder,
+  isCancelledWithoutTheBank,
   isBankConfirming,
   isKeptInStoppedSigning,
   isOpenPaymentOrder,
@@ -59,6 +61,12 @@ describe('payment order statuses', () => {
     const finished = lifecycleBody().match(/b\.signed_at IS NOT NULL OR b\.status IN \(([^)]*)\)/)
     expect(finished).not.toBeNull()
     expect([...finished![1]!.matchAll(/'(\w+)'/g)].map((m) => m[1]).sort()).toEqual([...SIGNING_FINISHED_BATCH_STATUSES].sort())
+  })
+
+  it('holds a payment for ended by the bank on the codes the trigger does', () => {
+    const ended = lifecycleBody().match(/NEW\.provider_status, ''\)\) NOT IN \(([^)]*)\)/)
+    expect(ended).not.toBeNull()
+    expect([...ended![1]!.matchAll(/'(\w+)'/g)].map((m) => m[1]).sort()).toEqual([...BANK_ENDED_PROVIDER_STATUSES].sort())
   })
 
   it('never lets a final status move', () => {
@@ -127,6 +135,17 @@ describe('isKeptInStoppedSigning', () => {
     expect(isKeptInStoppedSigning({ ...kept, provider_payment_id: null }, 'failed')).toBe(false)
     expect(isKeptInStoppedSigning({ ...kept, outcome_unknown_at: '2026-12-08T12:35:08Z' }, 'failed')).toBe(false)
     expect(isKeptInStoppedSigning({ ...kept, batch_id: null }, 'failed')).toBe(false)
+  })
+})
+
+describe('isCancelledWithoutTheBank', () => {
+  it('is a payment the bank had, cancelled here, that the bank has not said it ended', () => {
+    const cancelled = { status: 'cancelled', provider_payment_id: 'op-1', provider_status: 'RCVD' }
+    expect(isCancelledWithoutTheBank(cancelled)).toBe(true)
+    expect(isCancelledWithoutTheBank({ ...cancelled, provider_status: null })).toBe(true)
+    for (const provider_status of BANK_ENDED_PROVIDER_STATUSES) expect(isCancelledWithoutTheBank({ ...cancelled, provider_status })).toBe(false)
+    expect(isCancelledWithoutTheBank({ ...cancelled, provider_payment_id: null })).toBe(false)
+    for (const status of ['rejected', 'failed', 'submitted', 'accepted']) expect(isCancelledWithoutTheBank({ ...cancelled, status })).toBe(false)
   })
 })
 

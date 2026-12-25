@@ -5260,6 +5260,14 @@ const PERIOD: Record<string, StructuredErrorEntry> = {
     message_en:
       'Year-end tax dispositions (periodiseringsfond, excess depreciation, corporate tax and special payroll tax) are not supported for this company\'s legal form.',
   },
+  // The year-end step sends the skattemässiga justeringar it showed as saved
+  // (shownAdjustments): a colleague or another tab has saved others since, so
+  // the step neither saves over them nor books a tax that was never shown.
+  TAX_ADJUSTMENTS_CHANGED: {
+    httpStatus: 409,
+    message_sv: 'De skattemässiga justeringarna har ändrats i en annan flik eller av någon annan. Sidan visar nu vad som är sparat och bokfört. Kontrollera det och försök igen.',
+    message_en: 'The tax adjustments were changed in another tab or by somebody else. The page now shows what is saved and posted. Check it and try again.',
+  },
   // The EF declaration preview (egenavgifter, räntefördelning, EF
   // periodiseringsfond, expansionsfond) exists only for a form that files
   // NE-bilagan (filesIncomeReturn === 'NE'). Thrown by
@@ -5704,13 +5712,20 @@ const YEAR_END: Record<string, StructuredErrorEntry> = {
       'The fiscal period has no posted activity, so no year-end voucher can be created. Post or import the period activity before running year-end closing.',
     retryable: false,
   },
+  // The closing verifikat of an earlier program often comes with the SIE
+  // import and has moved the result already: that year is marked as closed.
   YEAR_END_RESULT_ZERO: {
     httpStatus: 409,
     message_sv:
-      'Årets resultat är 0 kr, så bokslutet har inget resultat att föra över till eget kapital. Har resultatet redan bokförts mot 8999 för hand: återför (storno) det verifikatet och kör bokslutet igen, så bokförs årets resultat i bokslutsverifikationen.',
+      'Årets resultat är redan 0 kr, så bokslutet har inget resultat att föra över till eget kapital. Är bokslutet gjort i ett tidigare program: klarmarkera året på sidan Bokslut i stället. Har resultatet bokförts mot 8999 för hand här: återför (storno) det verifikatet och kör bokslutet igen, så bokförs årets resultat i bokslutsverifikationen.',
     message_en:
-      'The year\'s result is 0 kr, so the year-end has no result to carry into equity. If the result was already booked against 8999 by hand, reverse (storno) that voucher and run the year-end again, so the year-end voucher books it.',
+      'The year\'s result is already 0 kr, so the year-end has no result to carry into equity. If the year-end was made in an earlier program, mark the year as closed on the Year-end page instead. If the result was booked against 8999 by hand here, reverse (storno) that voucher and run the year-end again, so the year-end voucher books it.',
     retryable: false,
+    remediation: {
+      description:
+        'Tell the user why. Read account 8999 for the year with gnubok_get_general_ledger. When its verifikat came with the SIE import, the earlier program booked it: ask the user whether the year-end was finished there, and if so stage gnubok_close_fiscal_period_external for the year. When it was booked here, stage gnubok_reverse_journal_entry for it and, after approval, gnubok_run_year_end again.',
+      tool: 'gnubok_get_general_ledger',
+    },
   },
   // Interim block (#3442), lifted when the per-invoice cut-off (årsomföring,
   // #3440) shipped: nothing raises it any more. The code stays registered:
@@ -10063,6 +10078,21 @@ const SALARY: Record<string, StructuredErrorEntry> = {
         'Calculate the run: gnubok_calculate_salary_run or POST /salary-runs/{id}/calculate. Only a draft calculates, so a run in review goes back first: gnubok_revert_salary_run or POST /salary-runs/{id}/revert.',
     },
   },
+  // Every employee was taken off the run after its calculation
+  // (hasAmountsWithoutEmployees, lib/salary/calculation-state.ts): there is
+  // nobody to book or declare its amounts for.
+  SALARY_RUN_AMOUNTS_WITHOUT_EMPLOYEES: {
+    httpStatus: 409,
+    message_sv:
+      'Lönekörningen har belopp men inga anställda. Ta den tillbaka till utkast (Ångra betald, Ångra godkännande, Tillbaka till utkast), lägg till dem som ska få lön, om det finns några, och beräkna den igen. Är den redan bokförd väljer du Korrigera lönekörning i stället.',
+    message_en:
+      'The salary run has amounts but no employees. Take it back to draft (Undo paid, Recall approval, Back to draft), add the people it should pay, if there are any, and calculate it again. If it is already booked, choose Correct payroll run instead.',
+    remediation: {
+      description:
+        'Calculate the run again as a draft, with the employees it should pay added first, or with none as a nollkörning. A run in review goes back to draft with gnubok_revert_salary_run, an approved one with gnubok_unapprove_salary_run before that (POST /salary-runs/{id}/revert and /unapprove), and a paid one once a person has clicked Ångra betald on its page. A booked one is corrected with gnubok_correct_salary_run (POST /salary-runs/{id}/correct).',
+    },
+    retryable: false,
+  },
   // An employee's net payout is below zero (lib/salary/approve-run.ts
   // negativeNetPayees): the nettolöneavdrag or a manual tax exceed the pay.
   // The salary verifikat credits the net to the bank, so it would not
@@ -11247,6 +11277,15 @@ const SALARY: Record<string, StructuredErrorEntry> = {
       'Lönen betalas via banken. Avbryt betalningarna under Betalningar först, annars betalas lönen ut två gånger.',
     message_en:
       'The salaries are being paid through the bank. Cancel those payments under Payments first, or the salaries are paid twice.',
+  },
+  // A correction whose earlier bank payment ended without paying, and nobody
+  // has said how much the employee has got (lib/salary/payment/payable.ts: earlierPayUnknown).
+  SALARY_RUN_EARLIER_PAY_UNKNOWN: {
+    httpStatus: 409,
+    message_sv:
+      'Det går inte att se hur mycket av lönen på den tidigare körningen som är betalt. Öppna rättelsen i Accounted och svara, så betalas rätt belopp.',
+    message_en:
+      'It is not known how much of the salary on the earlier run has been paid. Open the correction in Accounted and answer, so that the right amount is paid.',
   },
   SALARY_RUN_BANK_PAYMENT_NOT_READY: {
     httpStatus: 409,
@@ -13091,6 +13130,21 @@ const SKATTEVERKET: Record<string, StructuredErrorEntry> = {
       description:
         'Skip the skattekonto for now and continue with the other accounts; ask again later. The skattekonto is fetched right after each BankID consent and by the scheduled sync, and the user can fetch it now on the Skattekonto page in Accounted. If it stays empty, check the connection with gnubok_connect_skatteverket and have the user reconnect.',
       tool: 'gnubok_connect_skatteverket',
+    },
+    thrown_message_sv: true,
+  },
+  // Connected, and Skatteverket answered the fetch: it keeps no skattekonto for
+  // the company yet, or the person who signed in may not read it (the thrown
+  // text says which). Neither changes by asking again in the same sitting.
+  SKATTEKONTO_UNAVAILABLE: {
+    httpStatus: 409,
+    message_sv: 'Skatteverket lämnar inte ut något skattekonto för företaget ännu. Accounted frågar igen automatiskt.',
+    message_en:
+      'Skatteverket is connected but hands over no skattekonto for this company yet, so account_key "skattekonto" does not exist. Accounted asks again by itself.',
+    retryable: false,
+    remediation: {
+      description:
+        'Skip the skattekonto and continue with the other accounts. Nobody needs to connect again: Accounted asks Skatteverket again by itself, and account_key "skattekonto" appears once Skatteverket has the account. Do not ask again in this conversation.',
     },
     thrown_message_sv: true,
   },
@@ -16856,6 +16910,13 @@ const PAYMENT_ORDERS: Record<string, StructuredErrorEntry> = {
     message_sv: 'Banken tar emot den andra signeringen i sin internetbank. Den andra firmatecknaren signerar där före betalningsdagen.',
     message_en: 'The bank takes the second signature in its online bank. The other signatory signs there before the payment date.',
   },
+  PAYMENT_SECOND_SIGNATURE_INVOICE_CLOSED: {
+    httpStatus: 409,
+    message_sv:
+      'En faktura i signeringen är redan betald eller krediterad i bokföringen. Signeras den nu betalas den en gång till. Avbryt den betalningen under Betalningar. Är fakturan inte betald, ta först bort den felaktiga betalningen på fakturan.',
+    message_en:
+      'An invoice in the signing is already paid or credited in the books. Signed now, it is paid once more. Cancel that payment under Payments. If the invoice is not paid, first remove the wrong payment from the invoice.',
+  },
   PAYMENT_SIGNING_BASKET_UNSUPPORTED: {
     httpStatus: 409,
     message_sv: 'Banken kan inte signera flera betalningar med ett BankID. Signera en betalning i taget.',
@@ -18899,9 +18960,10 @@ const REGISTRY: Record<string, StructuredErrorEntry> = {
  * the rest is on its way, or read it only once loadErrorTexts() has resolved.
  */
 export const FIRST_LOAD_ERROR_CODES = [
-  // getErrorMessage(): the locked-year document refusal and a provider's
-  // refusal of one register.
+  // getErrorMessage(): the locked-year document refusal, a year an SIE import
+  // still holds and a provider's refusal of one register.
   'DOC_UPLOAD_PERIOD_LOCKED',
+  'SIE_IMPORT_UNFINISHED',
   'PROVIDER_RESOURCE_FORBIDDEN',
   // The re-date dialog's answer for a closed year.
   'TARGET_PERIOD_CLOSED',

@@ -8,6 +8,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createQueuedMockSupabase, payingAccountReads } from '@/tests/helpers'
 import { buildSalaryPaymentFile } from '../build-payment-file'
+import { effectiveNetPayout } from '../effective-net'
 import { buildSalaryBankList, salaryBankListFileName } from '../bank-list'
 
 const COMPANY_ID = 'company-1'
@@ -196,7 +197,10 @@ describe('buildSalaryBankList', () => {
       // Anna up 1 000; Bo's override is gone, so his payout drops by 500.
       { data: [{ ...rows[0], net_salary: 21000.5 }, { ...rows[1], tax_withheld_override: null }, rows[2]] },
       { data: { id: 'run-0', corrects_run_id: null } },
-      { data: rows.map((r, i) => ({ id: `sre-${i}`, ...r })) },
+      { data: rows.map((r, i) => ({ id: `sre-${i}`, salary_run_id: 'run-0', ...r })) },
+      // The bank paid each of them.
+      { data: rows.map((r, i) => ({ id: `o-${i}`, salary_run_id: 'run-0', employee_id: r.employee_id, status: 'executed', amount: effectiveNetPayout(r) })) },
+      { data: [] },
     ])
     const result = await buildSalaryBankList(supabase, { companyId: COMPANY_ID, runId: RUN_ID, userId: USER_ID, format: 'pain001' })
     expect(result.ok).toBe(true)
@@ -206,6 +210,7 @@ describe('buildSalaryBankList', () => {
     expect(result.list.correction).toEqual({
       correctsRunId: 'run-0',
       overpaid: [{ employee_id: 'emp-2', name: 'Bo Test', amount: 500 }],
+      open: [],
     })
   })
 

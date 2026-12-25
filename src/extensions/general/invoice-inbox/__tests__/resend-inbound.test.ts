@@ -38,6 +38,17 @@ describe('fetchInboundAttachment: a failure says whether asking again can help',
     vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status })))
     expect(isOutage(await failure())).toBe(outage)
   })
+
+  it('a download that never answers is ended, and asked for again', async () => {
+    resendAnswers({ data: { id: 'att_1', download_url: 'https://files.example/att_1' }, error: null })
+    const download = vi.fn(async (_url: string, init?: RequestInit) => {
+      expect(init?.signal).toBeInstanceOf(AbortSignal)
+      throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+    })
+    vi.stubGlobal('fetch', download)
+    expect(isOutage(await failure())).toBe(true)
+    expect(download).toHaveBeenCalledTimes(1)
+  })
 })
 
 describe('mayRedeliverOverMinuteCap', () => {
@@ -228,6 +239,13 @@ describe('extractSharedRecipientsForDomain (#2181)', () => {
     expect(
       extractSharedRecipientsForDomain(['x+lev@acme.se', 'not-an-email', '@arcim.io', 'foo@'], 'arcim.io'),
     ).toEqual([])
+  })
+
+  it('reads a local part in quotes, also one with a space in it', () => {
+    expect(extractSharedRecipientsForDomain(['"x7f2+lev"@arcim.io', '<"acme-ab x7f2"@arcim.io>'], 'arcim.io')).toEqual([
+      { localPart: 'x7f2', tag: 'lev' },
+      { localPart: 'acme-ab x7f2', tag: null },
+    ])
   })
 
   it('keeps extractLocalPartForDomain as the first entry', () => {

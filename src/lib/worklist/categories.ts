@@ -20,6 +20,7 @@ import { createLogger } from '@/lib/logger'
 import { supersededTwins, type TwinCandidate } from '@/lib/cash-accounts/twins'
 import { dbError } from '@/lib/errors/db-error'
 import { toError } from '@/lib/errors/to-error'
+import { invoiceNumberOf } from '@/lib/bookkeeping/invoice-number'
 import { roundOre } from '@/lib/money'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import { readInSlices } from '@/lib/supabase/read-in-slices'
@@ -43,6 +44,7 @@ import { BANKGIRO_SPLIT_METHOD } from '@/lib/transactions/part-suggestions'
 import { addDaysIso, todayIsoStockholm, previousMonthEndIso } from '@/lib/dates/iso'
 import { filterOverdueInvoices, filterOwedInvoices } from '@/lib/invoices/overdue'
 import { summarizeOverdueInvoices } from './overdue-summary'
+import { listPaymentsPaidTwice } from './paid-twice'
 import { PAYMENT_STATUSES_TO_BOOK, SETTLEMENT_STATUSES_TO_BOOK } from '@/lib/collections/settlements-ui'
 import { COLLECTIONS_BATCH_TYPE, collectionWorkCounts, type BatchItem, type BatchRemoval } from '@/lib/collections/batch'
 import { DAILY_BATCH_TYPES_FILTER } from '@/lib/pending-operations/daily-batches'
@@ -85,9 +87,12 @@ import { loadToPayQueue } from '@/lib/supplier-invoices/attest-queues'
 import { isAttestRole } from '@/lib/auth/invoicer-role'
 import { listSupplierPayeeAlerts } from '@/lib/payments/payee-alerts'
 import { listInvoicesAfterFailedPayment, listPaymentsInStoppedSignings, listSalariesAfterFailedPayment } from '@/lib/payments/orders/failed-payments'
+import { listUnheardPayments } from '@/lib/payments/orders/unheard-payments'
+import { correctedSalariesToSettle } from '@/lib/salary/payment/earlier-pay'
 import { readUnsignedPayments } from '@/lib/payments/orders/unsigned-payments'
 import { signingSwitchedOn } from '@/lib/signing/switched-on'
 import { filterOpenDeadlines } from '@/lib/deadlines/open'
+import { readReturnsToSign } from './returns-to-sign'
 import type {
   AttestedToPayDue,
   BankSwitchDue,
@@ -96,8 +101,10 @@ import type {
   InvoiceSetAllocation,
   OverdueInvoicesDue,
   PaymentFailedDue,
+  PaymentPaidTwiceDue,
   PaymentsToSignDue,
   PaymentsVerificationDue,
+  ReturnToSignDue,
   SkattekontoPaymentDue,
   SuggestedMatch,
   SupplierInvoiceAttestDue,
@@ -874,19 +881,22 @@ export async function getOverdueInvoicesDue(
 /**
  * Deadlines needing attention: same predicate as
  * lib/deadlines/status-engine.ts getDeadlinesNeedingAttention(), as a
- * head-count so badges don't fetch rows.
+ * head-count so badges don't fetch rows. `except`: the ids of those another
+ * row of Att göra stands in for (ReturnToSignDue.deadline_ids).
  */
 export async function countDeadlinesNeedingAction(
   supabase: SupabaseClient,
   companyId: string,
+  except: readonly string[] = [],
 ): Promise<number> {
-  const { count, error } = await filterOpenDeadlines(
+  const needing = filterOpenDeadlines(
     supabase
       .from('deadlines')
       .select('id', { count: 'exact', head: true })
       .eq('company_id', companyId),
   )
     .in('status', ['action_needed', 'overdue'])
+  const { count, error } = await (except.length > 0 ? needing.not('id', 'in', `(${except.join(',')})`) : needing)
   if (error) return logAndZero('deadline_action', companyId, error)
   return count ?? 0
 }
@@ -991,6 +1001,7 @@ type PayoutCandidateRow = {
 type CandidateRow = {
   id: string
   invoice_number?: string | null
+  external_invoice_number?: string | null
   supplier_invoice_number?: string | null
   total: number | null
   customer?: { name: string | null } | null
@@ -1079,7 +1090,7 @@ export async function listSuggestedMatches(
     fetchCandidatesChunked(invoiceIds, (chunk) =>
       supabase
         .from('invoices')
-        .select('id, invoice_number, total, customer:customers(name)')
+        .select('id, invoice_number, external_invoice_number, total, customer:customers(name)')
         .eq('company_id', companyId)
         .in('id', chunk)
         .in('status', [...MATCHABLE_INVOICE_STATUSES])
@@ -1145,7 +1156,7 @@ export async function listSuggestedMatches(
         ...base,
         kind: 'invoice',
         candidate_id: invoice.id,
-        candidate_number: invoice.invoice_number ?? null,
+        candidate_number: invoiceNumberOf(invoice),
         counterparty_name: invoice.customer?.name ?? null,
         candidate_total: invoice.total ?? null,
       })
@@ -1254,6 +1265,7 @@ export async function listInvoiceCombinationSuggestions(
     id: string
     customer_id: string | null
     invoice_number: string | null
+    external_invoice_number: string | null
     remaining_amount: number | string | null
     currency: string | null
     invoice_date: string | null
@@ -1290,7 +1302,7 @@ export async function listInvoiceCombinationSuggestions(
       filterOwedInvoices(
         supabase
           .from('invoices')
-          .select('id, customer_id, invoice_number, remaining_amount, currency, invoice_date, due_date, status, customer:customers(name)')
+          .select('id, customer_id, invoice_number, external_invoice_number, remaining_amount, currency, invoice_date, due_date, status, customer:customers(name)')
           .eq('company_id', companyId),
       ).limit(INVOICE_COMBINATION_POOL_LIMIT),
       supabase
@@ -1322,7 +1334,7 @@ export async function listInvoiceCombinationSuggestions(
               currency: r.currency,
               invoiceDate: r.invoice_date,
               dueDate: r.due_date,
-              number: r.invoice_number,
+              number: invoiceNumberOf(r),
               counterpartyName: r.customer?.name ?? null,
               status: r.status,
             }))
@@ -1771,9 +1783,9 @@ export async function countSupplierPayeeChangesDue(supabase: SupabaseClient, com
 
 /**
  * The bank payments that did not go through (see lib/worklist/types.ts
- * payment_failed): the salaries first, then the payments nobody signed and the
- * supplier invoices, each kind by its most pressing day. Soft-fails to none,
- * one kind without the others.
+ * payment_failed): the salaries first, then the payments nobody signed, those
+ * the bank has gone quiet about and the supplier invoices, each kind by its
+ * most pressing day. Soft-fails to none, one kind without the others.
  */
 export async function listPaymentsFailedDue(supabase: SupabaseClient, companyId: string): Promise<PaymentFailedDue[]> {
   const softly = <T,>(read: Promise<T[]>): Promise<T[]> =>
@@ -1782,8 +1794,9 @@ export async function listPaymentsFailedDue(supabase: SupabaseClient, companyId:
       return []
     })
   const kinds: PaymentFailedDue[][] = await Promise.all([
-    softly(listSalariesAfterFailedPayment(supabase, companyId)),
+    softly(listSalariesAfterFailedPayment(supabase, companyId, correctedSalariesToSettle)),
     softly(listPaymentsInStoppedSignings(supabase, companyId)),
+    softly(listUnheardPayments(supabase, companyId)),
     softly(listInvoicesAfterFailedPayment(supabase, companyId)),
   ])
   return kinds.flat()
@@ -1792,6 +1805,25 @@ export async function listPaymentsFailedDue(supabase: SupabaseClient, companyId:
 /** How many rows the payments that did not go through take (see listPaymentsFailedDue). */
 export async function countPaymentsFailedDue(supabase: SupabaseClient, companyId: string): Promise<number> {
   return (await listPaymentsFailedDue(supabase, companyId)).length
+}
+
+/**
+ * The bank rows that seem to be a payment leaving the account a second time
+ * (see lib/worklist/types.ts payment_paid_twice): one row each, newest first.
+ * Soft-fails to none.
+ */
+export async function listPaymentsPaidTwiceDue(supabase: SupabaseClient, companyId: string): Promise<PaymentPaidTwiceDue[]> {
+  try {
+    return await listPaymentsPaidTwice(supabase, companyId)
+  } catch (err) {
+    logAndZero('payment_paid_twice', companyId, err)
+    return []
+  }
+}
+
+/** How many payments seem to have left the account twice (see listPaymentsPaidTwiceDue). */
+export async function countPaymentsPaidTwiceDue(supabase: SupabaseClient, companyId: string): Promise<number> {
+  return (await listPaymentsPaidTwiceDue(supabase, companyId)).length
 }
 
 /**
@@ -1879,6 +1911,24 @@ export async function countDocumentsToSign(
   now: Date = new Date(),
 ): Promise<number> {
   return (await listDocumentsToSign(supabase, companyId, userId, now)).length
+}
+
+/**
+ * The declarations that lie at Skatteverket and wait for a signature
+ * (lib/worklist/types.ts return_to_sign), the most pressing first. Soft-fails
+ * to an empty list, like every count here.
+ */
+export async function listReturnsToSign(
+  supabase: SupabaseClient,
+  companyId: string,
+  now: Date = new Date(),
+): Promise<ReturnToSignDue[]> {
+  try {
+    return await readReturnsToSign(supabase, companyId, now)
+  } catch (err) {
+    logAndZero('return_to_sign', companyId, err)
+    return []
+  }
 }
 
 /** 1 when the payments verification is due to start or renew, else 0 (see listPaymentsVerificationDue). */

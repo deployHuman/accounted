@@ -53,6 +53,9 @@ export async function fetchReceivingEmail(
   return data
 }
 
+// A download that stops answering ends here and reads as Resend being away (isOutage), so the mail is delivered again.
+const ATTACHMENT_DOWNLOAD_TIMEOUT_MS = 60_000
+
 // Fetches a single attachment's bytes via its short-lived download_url.
 export async function fetchInboundAttachment(
   emailId: string,
@@ -65,7 +68,7 @@ export async function fetchInboundAttachment(
     throw new Error(`Failed to fetch attachment ${attachmentId}: ${error?.message ?? 'no data'}`, { cause: error })
   }
 
-  const response = await fetch(data.download_url)
+  const response = await fetch(data.download_url, { signal: AbortSignal.timeout(ATTACHMENT_DOWNLOAD_TIMEOUT_MS) })
   if (!response.ok) {
     throw Object.assign(new Error(`Download URL returned ${response.status} for attachment ${attachmentId}`), { status: response.status })
   }
@@ -116,11 +119,12 @@ export function extractSharedRecipientsForDomain(
   for (const addr of recipients) {
     // A header or a Received clause may write the address as `Name <a@b>` or `<a@b>`.
     const bare = addr.match(/<([^<>]*)>\s*$/)?.[1] ?? addr
-    const match = bare.match(/^\s*([^@\s]+)@([^@\s]+?)\s*$/)
+    // The part before the @ may stand in quotes (RFC 5321), and hold a space there.
+    const match = bare.match(/^\s*(?:"([^"@]+)"|([^@\s]+))@([^@\s]+?)\s*$/)
     if (!match) continue
-    const [, rawLocal, addrDomain] = match
+    const [, quotedLocal, plainLocal, addrDomain] = match
     if (addrDomain.toLowerCase() !== normalized) continue
-    const lower = rawLocal.toLowerCase()
+    const lower = (quotedLocal ?? plainLocal).toLowerCase()
     if (seen.has(lower)) continue
     seen.add(lower)
     const plus = lower.indexOf('+')
@@ -257,7 +261,8 @@ export function baseContentType(contentType: string | null | undefined): string 
 
 /**
  * Parts a mail carries for the mail's own sake: a calendar invite, an S/MIME
- * or PGP signature and its key, a contact card, a delivery report. None is a
+ * or PGP signature and its key, a contact card, a delivery report, a reaction.
+ * None is a
  * document in any form, so none can be underlag. A closed list on purpose:
  * a type the inbox merely does not take (a TIFF, a ZIP, an XML e-invoice) may
  * be the receipt in a format to send again, and keeps its rejection row.
@@ -274,6 +279,9 @@ const MAIL_MACHINERY_TYPES: ReadonlySet<string> = new Set([
   'message/delivery-status',
   'message/disposition-notification',
   'text/rfc822-headers',
+  // A Gmail emoji reaction to a mail, and the AMP rendering of a mail's own body.
+  'text/vnd.google.email-reaction+json',
+  'text/x-amp-html',
 ])
 
 export function isMailMachineryPart(contentType: string | null | undefined): boolean {

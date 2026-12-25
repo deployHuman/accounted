@@ -14,7 +14,7 @@ import { Dialog, DialogConsequence, DialogContent, DialogFooter, DialogFailure, 
 import { useToast } from '@/components/ui/use-toast'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
 import { Skeleton, LateReveal } from '@/components/ui/skeleton'
-import { GuidedSteps, HemCalm, type HemView, type LeadAction, type NeedRow } from './att-gora-views'
+import { GuidedSteps, HemCalm, hemHref, type HemView, type LeadAction, type NeedRow } from './att-gora-views'
 import { countRowSpecs } from './need-rows'
 import { isAwaitingAttestInList } from '@/lib/supplier-invoices/list-tabs'
 import type { SupplierInvoiceRow } from './StepItems'
@@ -25,7 +25,7 @@ import { switchDeepLink } from '@/lib/bank-feed/switch-link'
 import { useBookingScreenEnabled, useCompany } from '@/contexts/CompanyContext'
 import type { AiTaskCategory } from '@/lib/worklist/ai-task'
 import { pickHemStep, type HemNextStepFacts } from '@/lib/worklist/hem-step'
-import type { DocumentToSignDue, PaymentFailedDue, PaymentsVerificationDue, SuggestedMatch, SupplierPayeeChangeDue } from '@/lib/worklist/types'
+import type { DocumentToSignDue, PaymentFailedDue, PaymentPaidTwiceDue, PaymentsVerificationDue, SuggestedMatch, SupplierPayeeChangeDue } from '@/lib/worklist/types'
 import type { AllocationTransaction } from '@/components/transactions/MatchAllocationDialog'
 import { HEM_HREF } from '@/lib/navigation/hem-address'
 import { PAYMENTS_PAGE_PATH } from '@/lib/payments/orders/page-path'
@@ -72,6 +72,7 @@ import type {
   BankSwitchDue,
   ExpensePayoutDue,
   PaymentsToSignDue,
+  ReturnToSignDue,
   SkattekontoPaymentDue,
   SupplierInvoiceAttestDue,
   WorklistCounts,
@@ -132,6 +133,12 @@ interface AttGoraSectionProps {
    * member signing page.
    */
   documentsToSign?: DocumentToSignDue[]
+  /**
+   * Declarations at Skatteverket that nobody has signed (lib/worklist
+   * return_to_sign): one Signera row each, opening the page with the signing
+   * link, in place of the period's own deadline.
+   */
+  returnsToSign?: ReturnToSignDue[]
   /** The next skattekonto charge the balance does not cover: one Betala row. */
   skattekontoPayment?: SkattekontoPaymentDue | null
   /**
@@ -169,9 +176,16 @@ interface AttGoraSectionProps {
    * at the top of the list: one row per supplier invoice and one for the
    * salaries of a run that ended for the same reason, opening the invoice or
    * the run, where they are paid again, and one for the payments nobody
-   * signed, opening Betalningar, where they are cancelled first.
+   * signed, opening Betalningar, where they are cancelled first. And those the
+   * bank has gone quiet about, opening a step that says what to check.
    */
   paymentsFailed?: PaymentFailedDue[]
+  /**
+   * Bank rows that seem to be a payment leaving the account a second time
+   * (lib/worklist payment_paid_twice): one Granska row each, opening its own
+   * step, which leads to the bank row.
+   */
+  paymentsPaidTwice?: PaymentPaidTwiceDue[]
   /**
    * Bank rows that settle several open invoices of one counterparty
    * (lib/worklist listSuggestedMatches, the matches carrying `allocations`):
@@ -364,6 +378,7 @@ export default function AttGoraSection({
   expensePayouts = [],
   attestsDue = [],
   documentsToSign = [],
+  returnsToSign = [],
   skattekontoPayment = null,
   attestedToPay = null,
   paymentsToSign = null,
@@ -371,6 +386,7 @@ export default function AttGoraSection({
   paymentsVerification = null,
   supplierPayeeChanges = [],
   paymentsFailed = [],
+  paymentsPaidTwice = [],
   invoiceSets = [],
   suggestions = [],
   openQuestions = 0,
@@ -408,7 +424,7 @@ export default function AttGoraSection({
   const tAttest = useTranslations('att_gora_attest')
   const tBankPayments = useTranslations('bank_payments')
   const router = useRouter()
-  const { formatDateLong } = useFormat()
+  const { formatDateLong, dateTime } = useFormat()
   const bookingScreen = useBookingScreenEnabled()
   const { canWrite } = useViewerLock()
 
@@ -470,6 +486,12 @@ export default function AttGoraSection({
   const [attestError, setAttestError] = useState<string | null>(null)
   // Börja: the step on screen. undefined until the rows exist.
   const [stepKey, setStepKey] = useState<string | null | undefined>(initialStep ?? undefined)
+  // A link from Hem to a step keeps this section mounted: open the step it names.
+  const [linkedStep, setLinkedStep] = useState(initialStep)
+  if (initialStep !== linkedStep) {
+    setLinkedStep(initialStep)
+    if (initialStep) setStepKey(initialStep)
+  }
   // The grouped overdue row's facts, refreshed with the counts so its
   // count, amount and date never disagree.
   const [overdueInvoices, setOverdueInvoices] = useState(worklist.overdueInvoices ?? null)
@@ -520,7 +542,8 @@ export default function AttGoraSection({
         setOverdueInvoices(json.data.overdueInvoices ?? null)
         setCountsIncomplete(json.data.incomplete === true)
         // What the next step is picked from comes with the page: read it with the new counts.
-        if (nextStep) router.refresh()
+        // So do the returns to sign, whose deadlines the new counts leave out.
+        if (nextStep || json.data.counts.return_to_sign !== returnsToSign.length) router.refresh()
       }
     } catch (err) {
       // Stale counts self-correct on the next page load: never block the
@@ -668,8 +691,52 @@ export default function AttGoraSection({
 
   // Betala
   for (const item of paymentsFailed) {
-    const reason = failedPaymentReasonText(tBankPayments as unknown as BankPaymentsTranslator, item.status, item.reason_code)
+    // The bank has gone quiet: the row opens its step, which has room to say what to check on a phone too.
+    if (item.kind === 'unheard') {
+      const { state } = item
+      const words = `row_payment_unheard_${state === 'second_signature_in_bank' ? 'second_signature' : state}` as const
+      const to = { count: item.payee_names.length, payee: item.payee_names[0] }
+      const label = t(words, to)
+      const key = `payments-unheard-${state}-${item.currency}`
+      add({
+        key,
+        group: 'pay',
+        // Nobody has signed it, so no day of its own ever comes.
+        urgent: state === 'answer_lost',
+        icon: ExclamationTriangleIcon,
+        name: to.count === 1 ? to.payee : label,
+        label,
+        hint: t(`${words}_hint`, { ...to, where: state === 'second_signature' ? 'here' : 'bank' }),
+        detail: t(`${words}_detail`, { ...to, date: formatDate(state === 'no_answer' ? item.answered_at : item.due_date) }),
+        href: hemHref('borja', key),
+        stepGo: { label: t('row_payment_unheard_open'), href: PAYMENTS_PAGE_PATH },
+        due: item.due_date,
+        amount: { value: item.amount, currency: item.currency },
+        facts: [
+          ...fact('payee', item.payee_names.join(', ')),
+          ...fact('payment_day', formatDate(item.due_date)),
+          ...fact('bank_answered', state === 'answer_lost' ? null : formatDate(item.answered_at)),
+        ],
+      })
+      continue
+    }
     const failed = { group: 'pay', urgent: true, icon: ExclamationTriangleIcon, due: item.due_date, amount: { value: item.amount, currency: item.currency } } as const
+    if (item.kind === 'corrected_salary') {
+      const to = { count: item.payee_names.length, payee: item.payee_names[0] }
+      const label = t(item.answered ? 'row_corrected_salary_left' : 'row_corrected_salary_asked', to)
+      rows.push({
+        ...failed,
+        key: `corrected-salary-${item.salary_run_id}-${item.answered}`,
+        name: to.count === 1 ? to.payee : label,
+        label,
+        hint: t(item.answered ? 'row_corrected_salary_left_hint' : 'row_corrected_salary_asked_hint'),
+        href: `/salary/runs/${item.salary_run_id}`,
+        stepGo: { label: tHem('step_open') },
+        facts: fact('payee', item.payee_names.join(', ')),
+      })
+      continue
+    }
+    const reason = failedPaymentReasonText(tBankPayments as unknown as BankPaymentsTranslator, item.status, item.reason_code)
     if (item.kind !== 'supplier_invoice') {
       const to = { count: item.payee_names.length, payee: item.payee_names[0] }
       const row =
@@ -809,6 +876,33 @@ export default function AttGoraSection({
       href: `/signering/${d.signer_id}`,
       due: d.expires_at,
       facts: [...fact('role', d.role_label), ...fact('open_until', formatDateLong(d.expires_at))],
+    })
+  }
+
+  for (const item of returnsToSign) {
+    const period =
+      item.period_type === 'monthly'
+        ? dateTime(new Date(Date.UTC(item.year, item.period - 1, 15)), { month: 'long', year: 'numeric' })
+        : item.period_type === 'quarterly'
+          ? `Q${item.period} ${item.year}`
+          : item.tax_period
+    const due = item.due_date ? formatDateLong(item.due_date) : null
+    const deleted = item.deleted_on ? formatDateLong(item.deleted_on) : null
+    add({
+      key: `return-to-sign-${item.kind}-${item.tax_period}`,
+      group: 'sign',
+      icon: PencilSquareIcon,
+      label: t(`row_return_to_sign_${item.kind}${item.correction ? '_correction' : ''}`, { period }),
+      detail: [
+        due && t(item.due_date! < todayIso ? 'row_return_to_sign_overdue' : 'row_return_to_sign_due', { date: due }),
+        deleted && t('row_return_to_sign_deleted', { date: deleted }),
+      ]
+        .filter(Boolean)
+        .join(' · '),
+      hint: t(`row_return_to_sign_${item.kind}_hint`),
+      href: item.href,
+      due: item.sign_by ?? undefined,
+      facts: [...fact('period', period), ...fact('file_by', due), ...fact('deleted_on', deleted)],
     })
   }
 
@@ -963,6 +1057,27 @@ export default function AttGoraSection({
   }
 
   // Granska
+  // Urgent: the payee has money to pay back, and the bank row looks like one
+  // more to book. The row opens its step, which has room to say so on a phone
+  // too, and the step leads to the bank row.
+  for (const item of paymentsPaidTwice) {
+    const key = `payment-paid-twice-${item.transaction_id}`
+    const date = formatDate(item.date)
+    add({
+      key,
+      group: 'review',
+      urgent: true,
+      icon: ExclamationTriangleIcon,
+      name: item.payee_name ?? undefined,
+      label: item.payee_name ? t('row_payment_paid_twice', { payee: item.payee_name }) : t('row_payment_paid_twice_unnamed'),
+      hint: t('row_payment_paid_twice_hint', { purpose: item.purpose }),
+      detail: t('row_payment_paid_twice_detail', { purpose: item.purpose, date }),
+      href: hemHref('borja', key),
+      stepGo: { label: t('row_payment_paid_twice_open'), href: `/transactions?highlight=${item.transaction_id}` },
+      amount: { value: item.amount, currency: item.currency },
+      facts: [...fact('payee', item.payee_name), ...fact('date', date)],
+    })
+  }
   specRow('document-relevance', DocumentMagnifyingGlassIcon)
   specRow('document-unclassified', DocumentMagnifyingGlassIcon)
   specRow('document-field-review', DocumentMagnifyingGlassIcon)
@@ -999,7 +1114,18 @@ export default function AttGoraSection({
   })
 
   // Bevaka: time-driven.
-  specRow('deadlines', CalendarDaysIcon)
+  specRow('deadlines', CalendarDaysIcon, {
+    stepBody: (
+      <StepItems
+        kind="deadlines"
+        total={counts.deadline_action}
+        href="/deadlines"
+        // Told in a Signera row above, and left out of the count.
+        exceptIds={returnsToSign.flatMap((item) => item.deadline_ids)}
+        onActed={() => void refetchCounts()}
+      />
+    ),
+  })
   // One row for all of the company's overdue customer invoices
   // (lib/worklist OverdueInvoicesDue): a fact and where to act, landing on
   // Förfallna, the view that lists the same invoices.

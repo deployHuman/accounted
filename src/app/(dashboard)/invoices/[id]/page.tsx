@@ -122,6 +122,7 @@ import { InvoiceDueDate } from '@/components/invoices/InvoiceDueDate'
 import { offersInvoiceAttachments } from '@/lib/invoices/invoice-attachment-limits'
 import QuotePartDialog from '@/components/invoices/QuotePartDialog'
 import UncreditInvoiceDialog from '@/components/invoices/UncreditInvoiceDialog'
+import { LinkBookedVoucherDialog } from '@/components/invoices/LinkBookedVoucherDialog'
 import { CopyInvoiceToCustomersDialog } from '@/components/invoices/CopyInvoiceToCustomersDialog'
 import { quoteInvoicingProgress } from '@/lib/invoices/quote-partial-invoice'
 import { VatTreatmentNotice } from '@/components/invoices/VatTreatmentNotice'
@@ -314,6 +315,7 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
   // The editor's sentence for settings that did not load, before a send from the split button.
   const tEditor = useTranslations('invoice_editor')
   const tPaymentDetails = useTranslations('invoice_payment_details')
+  const tLinkBooked = useTranslations('link_booked_voucher')
   const locale = useLocale()
   const downloadLocale: ErrorLocale = locale.startsWith('sv') ? 'sv' : 'en'
   const downloadFailureCopy = {
@@ -617,6 +619,7 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
     setAutoRemindersEnabled(remindersActiveFor(settings.send_invoice_reminders))
   }, [companySettings])
   const [showBookConfirm, setShowBookConfirm] = useState(false)
+  const [showLinkBooked, setShowLinkBooked] = useState(false)
   const [bookVoucherPreview, setBookVoucherPreview] = useState<string | null>(null)
   // null = settings row not loaded; don't promise a reminder schedule then.
   // Otherwise the product-wide kill switch AND the company toggle (crm#95):
@@ -3592,14 +3595,9 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
                       <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
                         <span className="text-muted-foreground">{t('deduction_claim_none')}</span>
                         {skvClaimable && (
-                          // Grön teknik opens its own file list on this
-                          // invoice's row; ROT/RUT the list's file dialog.
+                          // Opens the file list of its own kind, on this invoice's row.
                           <Link
-                            href={
-                              hasGronTeknik
-                                ? `/invoices/rot-rut?new=1&type=gron_teknik&invoice=${invoice.id}`
-                                : '/invoices?rot-rut=1'
-                            }
+                            href={`/invoices/rot-rut?new=1&type=${hasGronTeknik ? 'gron_teknik' : hasRot ? 'rot' : 'rut'}&invoice=${invoice.id}`}
                             className={cn(ROW_ACTION_CLASS, 'whitespace-nowrap')}
                           >
                             {t('deduction_claim_cta')}
@@ -3632,6 +3630,11 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
                     {canWrite && (
                       <Button variant="outline" className="-my-1" onClick={openBookConfirm} loading={isUpdating}>
                         {t('book_action')}
+                      </Button>
+                    )}
+                    {canWrite && !isInvoicer && invoice.invoice_number && !hasAccruedItems && isLedgerCurrency(invoice.currency) && (
+                      <Button variant="ghost" className="-my-1" onClick={() => setShowLinkBooked(true)} disabled={isUpdating}>
+                        {tLinkBooked('action')}
                       </Button>
                     )}
                   </span>
@@ -4570,6 +4573,17 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
           conversions={quoteInvoices}
           open={showQuotePartDialog}
           onOpenChange={setShowQuotePartDialog}
+        />
+      )}
+
+      {showLinkBooked && (
+        <LinkBookedVoucherDialog
+          ledger="customer"
+          invoiceId={invoice.id}
+          amount={getDisplayTotal(invoice, { ore_rounding: oreRounding }).displayed}
+          currency={invoice.currency}
+          onOpenChange={setShowLinkBooked}
+          onLinked={fetchInvoice}
         />
       )}
 

@@ -103,7 +103,12 @@ import {
   supplierLineAccrualRefusals,
 } from '@/lib/bookkeeping/accruals/line-eligibility'
 import { INVOICE_VAT_TREATMENT_OVERRIDES } from '@/lib/invoices/invoice-vat-override'
-import { MAX_BANK_ROW_SPLIT, MAX_BATCH_ROT_RUT_PAYOUTS, MAX_CONFIRM_SUGGESTION_IDS } from '@/lib/reconciliation/limits'
+import {
+  MAX_BANK_ROW_SPLIT,
+  MAX_BANK_ROW_VOUCHER_LINKS,
+  MAX_BATCH_ROT_RUT_PAYOUTS,
+  MAX_CONFIRM_SUGGESTION_IDS,
+} from '@/lib/reconciliation/limits'
 import {
   ARTICLE_HOUSEWORK_TYPE_VALUES,
   DEDUCTION_LINE_ERRORS,
@@ -3592,6 +3597,14 @@ export const LinkSupplierInvoiceToVoucherSchema = z.object({
 })
 
 /**
+ * Link an unbooked customer or supplier invoice to the verifikat that already
+ * booked it ("Koppla till verifikat"), in place of Bokför.
+ */
+export const LinkRegistrationVoucherSchema = z.object({
+  journal_entry_id: uuid,
+})
+
+/**
  * Undo a link made with LinkSupplierInvoiceToVoucherSchema: `payment_id` is
  * the supplier_invoice_payments row the link wrote. The row is removed and
  * the invoice gets its amount back; the verifikat is not touched.
@@ -5218,7 +5231,7 @@ export const BankLinkSchema = z
     allocations: z
       .array(z.object({ journal_entry_id: uuid, amount: z.number() }))
       .min(2)
-      .max(MAX_BANK_ROW_SPLIT)
+      .max(MAX_BANK_ROW_VOUCHER_LINKS)
       .optional(),
     // Settlement account being reconciled. The voucher must have a line on this
     // account and the transaction must belong to it. Defaults to '1930' in the

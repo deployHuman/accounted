@@ -50,6 +50,7 @@ import { isOutage } from '@/lib/errors/outage'
 import { hasSIEFileExtension } from '@/lib/import/sie-file-extensions'
 import { storableJson, storableText } from '@/lib/invariants/storable-text'
 import { declaredDocumentType } from '@/lib/documents/upload-types'
+import { detectFileMagic } from '@/lib/core/documents/document-service'
 import {
   uploadAndExtract,
   sanitiseFilename,
@@ -94,6 +95,37 @@ function partShape(att: ReceivedMailAttachment, embedded?: boolean): InboundAtta
     size: att.size,
     embedded,
   }
+}
+
+/**
+ * Types a sender's mail client gives a file it could not name: a portal's
+ * invoice PDF sent as application/octet-stream with no extension
+ * ("attachment-2._"), an Outlook "Faktura_1.pdf" declared text/plain. Each
+ * was refused as a type the inbox does not take, and the invoice was lost.
+ * For these the first bytes say what the file is; a type that names a
+ * format is taken as declared. The upload checks the bytes again.
+ */
+const UNNAMED_PART_TYPES = new Set([
+  '',
+  'application/octet-stream',
+  'binary/octet-stream',
+  'application/unknown',
+  'application/download',
+  'application/x-download',
+  'application/force-download',
+  'text/plain',
+])
+
+/** A part's type: as declared, or for one its mail client could not name, the document type its bytes show. */
+function partDocumentType(declared: string, bytes: ArrayBuffer | Uint8Array): string {
+  if (!UNNAMED_PART_TYPES.has(baseContentType(declared))) return declared
+  const shown = detectFileMagic(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes))
+  return shown && EMAIL_ALLOWED_MIME_TYPES.has(shown) ? shown : declared
+}
+
+/** A file name whose extension names a document the inbox takes ("Faktura_1.pdf"). */
+function namesDocumentFile(name: string | null | undefined): boolean {
+  return EMAIL_ALLOWED_MIME_TYPES.has(declaredDocumentType({ name, type: 'application/octet-stream' }))
 }
 
 /** What the door writes on the rows it files (lib/intake/sources.ts). */
@@ -184,6 +216,13 @@ export const fileReceivedMail: FileReceivedMail = async (supabase, input) => {
   // mailed SIE file's proposal: such a file is read in under Import och
   // flytt instead (sie-mail-proposal.ts, uploadedMailSIERefusal).
   const proposesSIE = door.arrivalSource !== 'upload'
+  // A mail read out of a person's own mailbox stays in that mailbox, so it is
+  // not lost when the Inkorg keeps nothing of it. There a row saying a part
+  // could not be read (a calendar invite, a Gmail reaction) or that the mail
+  // had nothing to file is only noise, and the reader leaves none: the mail's
+  // history event still says what became of it. What a person forwards or
+  // uploads on purpose keeps its row, so that mail never vanishes.
+  const fromOwnMailbox = door.arrivalSource === 'mailbox'
   // The mail's fields as the rows hold them and are looked up by. mail.html
   // and mail.text stay as they came: the body document embeds them.
   const { from, to, subject, messageId, receivedAt, bodyText } = storableJson({
@@ -396,6 +435,9 @@ export const fileReceivedMail: FileReceivedMail = async (supabase, input) => {
     // it, which none can do for one that does not render. An outage is
     // thrown instead (triesAgain).
     let bodyNotFiled: unknown
+    // The body rendered to nothing to archive: an empty body, or a mail-client
+    // note next to signature images. Not set for one that failed to render.
+    let bodyHoldsNothing = false
     // The body item another door filed for this mail in this company: one
     // with no attachment id, a document, the mail's Message-ID and the same
     // sender (a Message-ID alone is the sender's word). Null for a mail
@@ -467,6 +509,7 @@ export const fileReceivedMail: FileReceivedMail = async (supabase, input) => {
       if (!bodyDoc) {
         try {
           bodyDoc = await renderBodyUnderlag()
+          if (!bodyDoc) bodyHoldsNothing = true
         } catch (err) {
           console.error('[invoice-inbox/inbound] Email-body rendering failed:', err)
         }
@@ -520,6 +563,28 @@ export const fileReceivedMail: FileReceivedMail = async (supabase, input) => {
       }
     }
 
+    // The mail's own error row, with no attachment id: what the Inkorg keeps
+    // of a mail when nothing of it was filed.
+    const storeMailErrorRow = async (errorMessage: string) => {
+      const { error: rowError } = await supabase.from('invoice_inbox_items').insert({
+        company_id: companyId,
+        user_id: userId,
+        status: 'error',
+        source: stamp.source,
+        email_from: from,
+        email_subject: subject,
+        email_received_at: receivedAt,
+        email_body_text: bodyText,
+        resend_email_id: dedupeKey,
+        kind_hint: kindHint,
+        error_message: errorMessage,
+        raw_email_payload: { messageId },
+        channel_context: doorContext,
+      })
+      // Nothing of the mail is stored: the door is told, not answered.
+      if (rowError) throw new Error(`Error row for the mail not stored: ${rowError.message}`)
+    }
+
     if (documentAttachments.length === 0) {
       // Body-only mail: for app-store, SaaS and travel receipts the body
       // IS the receipt, and often the only underlag the user has. Filed
@@ -536,27 +601,15 @@ export const fileReceivedMail: FileReceivedMail = async (supabase, input) => {
       if (body) {
         return withTruncation({ processed: 1, reason: 'email_body', inbox_item_id: body.inbox_item_id, attachments: ignoredOutcomes })
       }
-      // Fall through to the error row so the mail never vanishes.
-      const { error: rowError } = await supabase.from('invoice_inbox_items').insert({
-        company_id: companyId,
-        user_id: userId,
-        status: 'error',
-        source: stamp.source,
-        email_from: from,
-        email_subject: subject,
-        email_received_at: receivedAt,
-        email_body_text: bodyText,
-        resend_email_id: dedupeKey,
-        kind_hint: kindHint,
-        error_message:
-          signatureImages.length > 0
-            ? 'Mejlet innehöll bara signaturbilder och ingen mejltext att spara som underlag'
-            : NO_ATTACHMENTS_ERROR,
-        raw_email_payload: { messageId },
-        channel_context: doorContext,
-      })
-      // Nothing of the mail is stored: the door is told, not answered.
-      if (rowError) throw new Error(`Error row for the mail not stored: ${rowError.message}`)
+      // Out of the person's own mailbox, a mail with nothing to file leaves
+      // nothing behind (fromOwnMailbox). A body that failed to render or to
+      // be filed keeps its row there too: it may be the receipt.
+      if (!(fromOwnMailbox && bodyHoldsNothing && !bodyNotFiled)) {
+        // Fall through to the error row so the mail never vanishes.
+        await storeMailErrorRow(
+          signatureImages.length > 0 ? 'Mejlet innehöll bara signaturbilder och ingen mejltext att spara som underlag' : NO_ATTACHMENTS_ERROR,
+        )
+      }
       return withTruncation({ processed: 0, reason: 'no_attachments', attachments: ignoredOutcomes })
     }
 
@@ -734,18 +787,22 @@ export const fileReceivedMail: FileReceivedMail = async (supabase, input) => {
     // own (filed, duplicate, rejected or failed), so the mail stays
     // visible; a text/plain part alone keeps its rejection row. An SIE
     // file is text too, and some systems declare it so: its name tells.
+    // So does a PDF or a photo its mail client declared text/plain: it is
+    // read, not set aside without a row.
     const isTextAlternative = (type: string | null | undefined, name: string | null | undefined) =>
-      isPlainTextPart(type) && !hasSIEFileExtension(name ?? '')
+      isPlainTextPart(type) && !hasSIEFileExtension(name ?? '') && !namesDocumentFile(name)
     const hasNonTextPart = documentAttachments.some((att) => !isTextAlternative(att.contentType, att.filename))
     // The same for the parts a mail carries for its own sake (a calendar
     // invite, an S/MIME signature, a contact card): never a document,
     // and next to a part that can be one, their rejection row was a
     // "could not be read" line beside the invoice that was read
     // (crm#1809). That other part leaves a row whatever becomes of it,
-    // so the mail stays visible; alone, they keep their rejection row.
+    // so the mail stays visible; alone, they keep their rejection row,
+    // except out of the person's own mailbox (fromOwnMailbox).
     const hasDocumentPart = documentAttachments.some(
       (att) => !isTextAlternative(att.contentType, att.filename) && !isMailMachineryPart(att.contentType),
     )
+    const setsAsideMachinery = hasDocumentPart || fromOwnMailbox
 
     // What is left of the mail's caps for a forwarded mail's parts: the
     // documents, and the parts the history names. Only a part that can
@@ -759,7 +816,7 @@ export const fileReceivedMail: FileReceivedMail = async (supabase, input) => {
         (att) =>
           declaredDocumentType({ name: att.filename, type: att.contentType }) !== 'message/rfc822' &&
           !(hasNonTextPart && isTextAlternative(att.contentType, att.filename)) &&
-          !(hasDocumentPart && isMailMachineryPart(att.contentType)),
+          !(setsAsideMachinery && isMailMachineryPart(att.contentType)),
       ).length
 
     for (const att of documentAttachments) {
@@ -767,7 +824,7 @@ export const fileReceivedMail: FileReceivedMail = async (supabase, input) => {
         attachmentOutcomes.push({ id: att.id, outcome: 'ignored', reason: 'text_part', mime: 'text/plain' })
         continue
       }
-      if (hasDocumentPart && isMailMachineryPart(att.contentType)) {
+      if (setsAsideMachinery && isMailMachineryPart(att.contentType)) {
         attachmentOutcomes.push({ id: att.id, outcome: 'ignored', reason: 'mail_part', mime: sanitiseMime(baseContentType(att.contentType)) })
         continue
       }
@@ -807,11 +864,24 @@ export const fileReceivedMail: FileReceivedMail = async (supabase, input) => {
         // The type the sender's mail client declared, read the way the
         // upload doors read it: a JPEG declared image/jpg is a JPEG, and
         // a known file sent as application/octet-stream is what its
-        // extension says. The upload checks the bytes against it.
+        // extension says. One it could not name is what its bytes show
+        // (partDocumentType). The upload checks the bytes against it.
+        const declared = declaredDocumentType({ name: filename, type: fetched.contentType })
         const download = {
           ...fetched,
           filename,
-          contentType: declaredDocumentType({ name: filename, type: fetched.contentType }),
+          contentType: partDocumentType(declared, fetched.buffer),
+        }
+        // A part whose bytes show an image is then classified as a declared
+        // image is: a small inline one is the sender's decoration (a shop's
+        // order mail sends its product pictures as application/octet-stream),
+        // and with nothing else filed the body is (onlyRefused below).
+        if (
+          download.contentType !== declared &&
+          isSignatureImage({ ...partShape(att, embeddedIds.has(normaliseContentId(att.contentId))), content_type: download.contentType })
+        ) {
+          attachmentOutcomes.push({ id: att.id, outcome: 'ignored', reason: 'signature_image', mime: download.contentType })
+          continue
         }
 
         // Gmail "Forward as attachment" wraps the original email as message/rfc822.
@@ -870,7 +940,7 @@ export const fileReceivedMail: FileReceivedMail = async (supabase, input) => {
               !bodyOnly &&
               !innerIsSignature[i] &&
               !(innerHasNonTextPart && isTextAlternative(inner.contentType, inner.filename)) &&
-              !(innerHasDocumentPart && isMailMachineryPart(inner.contentType))
+              !((innerHasDocumentPart || fromOwnMailbox) && isMailMachineryPart(inner.contentType))
             if (document) {
               if (forwardedDocumentsLeft <= 0) {
                 innerDropped[i] = true
@@ -964,12 +1034,23 @@ export const fileReceivedMail: FileReceivedMail = async (supabase, input) => {
           for (let i = 0; i < innerAttachments.length; i++) {
             if (innerDropped[i]) continue
             const inner = innerAttachments[i]
-            const innerType = declaredDocumentType({ name: inner.filename, type: sanitiseMime(inner.contentType) })
+            const innerDeclared = declaredDocumentType({ name: inner.filename, type: sanitiseMime(inner.contentType) })
             const innerName = sanitiseFilename(inner.filename, `attachment-${i}`)
             const innerBuffer = inner.content
             if (!innerBuffer) continue
+            const innerType = partDocumentType(innerDeclared, innerBuffer)
             const innerId = `${att.id}#${i}`
-            if (innerIsSignature[i]) {
+            // Read as the outer mail's parts are: one whose bytes show a small inline image is a decoration.
+            const innerShownSignature =
+              innerType !== innerDeclared &&
+              isSignatureImage({
+                content_type: innerType,
+                content_disposition: inner.contentDisposition,
+                content_id: inner.contentId,
+                size: inner.size,
+                embedded: inner.related,
+              })
+            if (innerIsSignature[i] || innerShownSignature) {
               attachmentOutcomes.push({ id: innerId, outcome: 'ignored', reason: 'signature_image', mime: innerType })
               continue
             }
@@ -977,7 +1058,7 @@ export const fileReceivedMail: FileReceivedMail = async (supabase, input) => {
               attachmentOutcomes.push({ id: innerId, outcome: 'ignored', reason: 'text_part', mime: 'text/plain' })
               continue
             }
-            if (innerHasDocumentPart && isMailMachineryPart(inner.contentType)) {
+            if ((innerHasDocumentPart || fromOwnMailbox) && isMailMachineryPart(inner.contentType)) {
               attachmentOutcomes.push({ id: innerId, outcome: 'ignored', reason: 'mail_part', mime: sanitiseMime(baseContentType(inner.contentType)) })
               continue
             }
@@ -1150,7 +1231,8 @@ export const fileReceivedMail: FileReceivedMail = async (supabase, input) => {
     // earlier delivery refused counts as refused: that delivery may have
     // stopped before it had the body.
     const onlyRefused = attachmentOutcomes.every((o) => o.outcome === 'rejected' || o.outcome === 'ignored' || refusedBefore.has(o.id))
-    if (onlyRefused && isSubstantiveMail(mail.html, mail.text)) {
+    const substantive = onlyRefused && isSubstantiveMail(mail.html, mail.text)
+    if (substantive) {
       const body = await fileEmailBody()
       // The refused parts' rows do not say that the body, the receipt here, is missing.
       if (!body && bodyNotFiled) notStored.push(bodyNotFiled)
@@ -1168,6 +1250,13 @@ export const fileReceivedMail: FileReceivedMail = async (supabase, input) => {
     // Something of the mail left no trace at all. What the mail did become is
     // filed by now: the next delivery skips it and takes up the rest.
     if (notStored.length > 0) throw notStored[0]
+    // Out of the person's own mailbox every part was set aside and no body
+    // filed: the mail had nothing to file and leaves no row, unless its body
+    // is the receipt and failed to render, which keeps the mail's own row.
+    if (fromOwnMailbox && results.length === 0 && attachmentOutcomes.every((o) => o.outcome === 'ignored')) {
+      if (substantive) await storeMailErrorRow(NO_ATTACHMENTS_ERROR)
+      return withTruncation({ processed: 0, reason: 'no_attachments', results, attachments: attachmentOutcomes })
+    }
     return withTruncation({ processed: results.length, results, attachments: attachmentOutcomes })
   }
 
