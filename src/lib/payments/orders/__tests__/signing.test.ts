@@ -552,6 +552,23 @@ describe('startPaymentSigning', () => {
     expect(events()).toContainEqual(expect.objectContaining({ payment_order_id: 'o1', to_status: 'failed', detail: { code: 'SWEDBANK_CLEARING_FIVE_DIGITS' } }))
   })
 
+  it('fails, before anything reaches the bank, a payment to an account with more digits than its bank uses, a supplier\'s too', async () => {
+    const provider = fakeProvider()
+    registerPaymentInitiationProvider(provider)
+    const single = batch({ signing_target: 'payment', order_count: 1 })
+    const payee = { payee_type: 'bank_account' as const, payee_bankgiro: null, payee_clearing: '6000', payee_account: '0123456789', reference_type: 'message' as const, reference: 'Faktura 1' }
+    const refused = claimedOrder('o1', { ...payee, status: 'failed' })
+    db.setTable('payment_orders', [{ data: [order('o1', payee)] }, { data: [{ id: 'o1' }] }, { data: [refused] }, { data: [refused] }])
+    db.setTable('rpc:claim_payment_orders_for_signing', { data: { ok: true, batch: single, orders: [claimedOrder('o1', payee)] } })
+    db.setTable('payment_order_batches', { data: single })
+
+    const result = await startPaymentSigning(ctx, { orderIds: ['o1'], method: 'qr', signer: SIGNER })
+
+    expect(result).toMatchObject({ ok: false, code: 'PAYMENT_PROVIDER_REFUSED', details: { provider_code: 'PAYEE_ACCOUNT_TOO_LONG', payment_order_id: 'o1' } })
+    expect(provider.createPayment).not.toHaveBeenCalled()
+    expect(orderPatches()).toContainEqual(expect.objectContaining({ status: 'failed', provider_error_code: 'PAYEE_ACCOUNT_TOO_LONG' }))
+  })
+
   it('releases, rather than strands, a refused order its failure could not be written for', async () => {
     const provider = fakeProvider()
     registerPaymentInitiationProvider(provider)
@@ -630,6 +647,36 @@ describe('startPaymentSigning', () => {
     expect(instruction.payee).toMatchObject(fields.payee_type === 'iban' ? { iban: 'SE4550000000058398257466' } : fields.payee_type === 'bank_account' ? { clearing: '6000', account: '123456789' } : { bankgiro: '50501055' })
     expect(claimed.payee_name).toBe('Anna Maria Elisabeth Exempelsson Provnamn')
     expect(orderPatches().some((patch) => 'payee_name' in patch)).toBe(false)
+  })
+
+  // Länsförsäkringar refused a payment to an account whose message had 13 characters: it takes 12.
+  it.each([
+    ['cuts it to 12 for a payment to an account', 'ELLFSESS', { payee_type: 'bank_account' as const, payee_bankgiro: null, payee_clearing: '6000', payee_account: '123456789' }, 'Privat utläg'],
+    ['cuts it to 12 for a payment to a Swedish IBAN', 'ELLFSESS', { payee_type: 'iban' as const, payee_bankgiro: null, payee_iban: 'SE4550000000058398257466' }, 'Privat utläg'],
+    ['leaves it whole for a bankgiro payment', 'ELLFSESS', { payee_type: 'bankgiro' as const }, 'Privat utlägg'],
+    ['leaves it whole from another bank', 'ESSESESS', { payee_type: 'bank_account' as const, payee_bankgiro: null, payee_clearing: '6000', payee_account: '123456789' }, 'Privat utlägg'],
+  ])('a message longer than Länsförsäkringar takes: %s', async (_name, bic, payee, sent) => {
+    const provider = fakeProvider({ createPayment: vi.fn().mockRejectedValue(new PaymentProviderError('busy', 'RATE_LIMITED', true, 429)) })
+    registerPaymentInitiationProvider(provider)
+    const fields = {
+      ...payee,
+      purpose: 'manual' as const,
+      reference_type: 'message' as const,
+      reference: 'Privat utlägg',
+      debtor_snapshot: { ...order('o1').debtor_snapshot, bic },
+    }
+    const claimed = claimedOrder('o1', fields)
+    db.setTable('payment_orders', [{ data: [order('o1', fields)] }, { data: [{ id: 'o1' }] }, { data: [] }])
+    const single = batch({ signing_target: 'payment', order_count: 1 })
+    db.setTable('rpc:claim_payment_orders_for_signing', { data: { ok: true, batch: single, orders: [claimed] } })
+    db.setTable('payment_order_batches', { data: single })
+
+    await startPaymentSigning(ctx, { orderIds: ['o1'], method: 'qr', signer: SIGNER })
+
+    const instruction = (provider.createPayment as ReturnType<typeof vi.fn>).mock.calls[0]![1] as { reference: unknown }
+    expect(instruction.reference).toEqual({ type: 'message', value: sent })
+    // The order keeps the whole message.
+    expect(orderPatches().some((patch) => 'reference' in patch)).toBe(false)
   })
 
   it.each([

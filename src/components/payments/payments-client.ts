@@ -42,6 +42,8 @@ export interface PayableAccount {
    * which pays them, or null when none is connected. Absent elsewhere.
    */
   giro_account_id?: string | null
+  /** The longest message the bank takes on a payment to a bank account, where it is shorter than the usual one. Absent elsewhere. */
+  account_message_max?: number
   /** A payment from the account is signed by the company's owner alone: the signing says whose BankID it takes (ownerMustSignFor). Absent elsewhere. */
   owner_must_sign?: boolean
   /** With owner_must_sign: the server is sure of the owner's number, so the signing asks for none (signerKnownFor). Absent elsewhere. */
@@ -182,6 +184,14 @@ export interface PaymentOrder {
    * on other payments and from servers before it.
    */
   looks_paid?: SalaryPaidSign[]
+  /**
+   * On one run's payments (salaryRunId): the bank refused or closed it, or
+   * holds it unsigned in a signing that stopped, and the salary has not gone
+   * out another way. Att göra asks for the same ones
+   * (lib/payments/orders/failed-payments, salaryPaymentsNotPaidOut). Absent
+   * otherwise and from servers before it.
+   */
+  not_paid_out?: boolean
   /** Approved through the API on behalf of a person in the caller's own system: who, as the call named them (lib/payments/orders/approval-note). Absent otherwise. */
   approval_note?: string
   /** On a cancelled order, who cancelled it (lib/payments/orders/order-ending). Absent when the history does not say. */

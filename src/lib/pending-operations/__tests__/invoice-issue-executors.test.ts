@@ -26,6 +26,7 @@ vi.mock('@/lib/supabase/server', async (importOriginal) => ({
 const noBooks = createRowsMockSupabase({ journal_entries: [] })
 
 vi.mock('@/lib/usage/free-email', async () => ({ ...(await import('@/tests/free-email-fake')), freeEmailLimitRefusal }))
+import { renderToBuffer } from '@react-pdf/renderer'
 import { createRowsMockSupabase, createQueuedMockSupabase, makeInvoice, makeCustomer } from '@/tests/helpers'
 import { eventBus } from '@/lib/events'
 import { MandatoryDimensionMissingError } from '@/lib/bookkeeping/dimension-errors'
@@ -93,6 +94,7 @@ vi.mock('@/lib/invoices/invoice-attachments', () => ({
 }))
 
 vi.mock('@/lib/invoices/invoice-deliveries', () => ({
+  releaseInvoiceDelivery: vi.fn(),
   reserveInvoiceDelivery: vi.fn().mockResolvedValue('delivery-1'),
   sendTrackedInvoiceEmail: mocks.sendTrackedInvoiceEmail,
   recordManualInvoiceDelivery: mocks.recordManualInvoiceDelivery,
@@ -125,6 +127,7 @@ import { unlinkedVerifikatRefusal } from '@/lib/invoices/unlinked-verifikat'
 import { commitPendingOperation } from '../commit'
 import { commitRefusalAnswer } from '../refusal-answer'
 import { ensureInvoiceNumber } from '@/lib/invoices/ensure-invoice-number'
+import { releaseInvoiceDelivery } from '@/lib/invoices/invoice-deliveries'
 import { getActor, type CommitActor } from '@/lib/bookkeeping/actor-context'
 import { getActiveCompanyId } from '@/lib/company/context'
 
@@ -257,6 +260,25 @@ describe('commitPendingOperation: send_invoice issues before it emails', () => {
     expect(result).toMatchObject(CHANGED)
     expect(result.error).toContain('Fakturan ändrades medan den ställdes ut')
     expect(mocks.createInvoiceJournalEntry).not.toHaveBeenCalled()
+    expect(mocks.sendTrackedInvoiceEmail).not.toHaveBeenCalled()
+  })
+
+  const UNREAD = { data: null, error: { message: 'connection lost' } }
+  it.each([
+    ['the draft with its VAT registration', 'INVOICE_VAT_REGISTRATION_UNREADABLE', [UNREAD]],
+    ['the accounting method it depends on', 'SETTINGS_ACCOUNTING_METHOD_UNREADABLE', [{ data: { customer, items: [] }, error: null }, UNREAD]],
+  ])('%s cannot be read: nothing is sent and the proposal keeps waiting', async (_what, code, reads) => {
+    const { supabase, enqueue, findCalls } = createQueuedMockSupabase()
+    enqueue({ data: { id: 'op-1' }, error: null }) // CAS claim
+    enqueue({ data: { ...draftInvoice(), vat_treatment: 'foreign_registration' }, error: null })
+    enqueue({ data: SETTINGS, error: null })
+    reads.forEach((read) => enqueue(read))
+
+    const result = await commitPendingOperation(supabase as never, 'user-1', 'company-1', op('send_invoice'))
+
+    expect(result).toMatchObject({ code, operation_status: 'pending' })
+    expect(findCalls('pending_operations', 'update').at(-1)).toEqual([{ status: 'pending' }])
+    expect(vi.mocked(ensureInvoiceNumber)).not.toHaveBeenCalled()
     expect(mocks.sendTrackedInvoiceEmail).not.toHaveBeenCalled()
   })
 
@@ -834,6 +856,24 @@ describe('commitPendingOperation: send_invoice on an issued credit note', () => 
 
     expect(result.code).toBe('INVOICE_SEND_UNCONFIRMED')
     expect(result.operation_status).not.toBe('pending')
+  })
+
+  it.each([
+    ['the PDF cannot be made', () => vi.mocked(renderToBuffer).mockRejectedValueOnce(new Error('PDF render exploded'))],
+    ['the email is refused before it leaves', () => mocks.sendTrackedInvoiceEmail.mockRejectedValueOnce(new Error('storage is down'))],
+  ])('holds no reservation when %s, so a colleague can send it', async (_case, refuse) => {
+    refuse()
+    const { supabase, enqueue } = createQueuedMockSupabase()
+    enqueue({ data: { id: 'op-1' }, error: null }) // CAS claim
+    enqueue({ data: creditNote(), error: null })
+    enqueue({ data: ORIGINAL, error: null })
+    enqueue({ data: SETTINGS, error: null })
+    enqueue({ data: null, error: null }) // dispatcher
+
+    const result = await commitPendingOperation(supabase as never, 'user-1', 'company-1', op('send_invoice'))
+
+    expect(result.status).not.toBe('committed')
+    expect(releaseInvoiceDelivery).toHaveBeenCalledExactlyOnceWith({ companyId: 'company-1', userId: 'user-1', deliveryId: 'delivery-1' })
   })
 
   it('refuses one whose issue did not finish (original not yet credited) and emails nothing', async () => {
