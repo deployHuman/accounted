@@ -154,7 +154,7 @@ const CONTEXT_FALLBACKS: Record<ErrorContext, Bilingual> = {
   article: { sv: 'Kunde inte hantera artikeln. Försök igen.', en: 'Could not process the article. Please try again.' },
   supplier: { sv: 'Kunde inte hantera leverantören. Försök igen.', en: 'Could not process the supplier. Please try again.' },
   transaction: { sv: 'Kunde inte hantera transaktionen. Försök igen.', en: 'Could not process the transaction. Please try again.' },
-  journal_entry: { sv: 'Kunde inte hantera verifikationen. Försök igen.', en: 'Could not process the journal entry. Please try again.' },
+  journal_entry: { sv: 'Kunde inte hantera verifikationen. Försök igen.', en: 'Could not process the voucher. Please try again.' },
   settings: { sv: 'Kunde inte spara inställningarna. Försök igen.', en: 'Could not save settings. Please try again.' },
   auth: { sv: 'Ett fel uppstod vid inloggningen. Försök igen.', en: 'An error occurred while signing in. Please try again.' },
   salary: { sv: 'Kunde inte hantera löneuppgifterna. Försök igen.', en: 'Could not process the payroll data. Please try again.' },
@@ -356,11 +356,17 @@ const FINANCE_LEASE_NAMED_REFUSALS: ReadonlySet<string> = new Set([
   'FINANCE_LEASE_ACCOUNT_VAT',
 ])
 
-/** A VAT registration's refusals, each written where it is refused with the account or the country named. */
+/** A VAT registration's refusals, each written where it is refused with the account, the row or the country named. */
 const VAT_REGISTRATION_NAMED_REFUSALS: ReadonlySet<string> = new Set([
   'VAT_REGISTRATION_EXISTS',
   'ACCOUNT_IN_VAT_REGISTRATION',
   'ACCOUNT_HAS_VAT_CODE',
+  'SI_VAT_REGISTRATION_NOT_ACTIVE',
+  'SI_VAT_REGISTRATION_PURCHASE',
+  'SI_VAT_REGISTRATION_RATE',
+  'SI_VAT_REGISTRATION_ROW_VAT',
+  'SI_VAT_REGISTRATION_ACCOUNT_MISSING',
+  'SI_VAT_REGISTRATION_SWEDISH_ACCOUNT',
 ])
 
 /**
@@ -1014,12 +1020,12 @@ function mapErrorMessage(error: unknown, options: GetErrorMessageOptions): strin
       // (#3312), so this fires only for a target someone chose in a mapping:
       // point back at that choice, never at a page outside the user's flow.
       // The English registry text is returned above unchanged. Class 9 chosen
-      // for a year that cannot keep it says why (sie-class9.ts).
+      // where it cannot be kept says why (sie-class9.ts).
       if (structured.code === 'SIE_IMPORT_UNSUPPORTED_ACCOUNT_CLASS') {
-        const { account_numbers: accounts, class_9: class9, appending } =
-          (structured.details ?? {}) as { account_numbers?: unknown; class_9?: Class9KeepRefusal; appending?: boolean }
+        const { account_numbers: accounts, class_9: class9 } =
+          (structured.details ?? {}) as { account_numbers?: unknown; class_9?: Class9KeepRefusal }
         if (Array.isArray(accounts) && accounts.length > 0) {
-          if (class9) return class9KeepRefusalSentence(accounts as string[], class9, appending)
+          if (class9) return class9KeepRefusalSentence(accounts as string[], class9)
           const list = (accounts as string[]).join(', ')
           const subject = accounts.length === 1 ? `Målkonto ${list} ligger` : `Målkontona ${list} ligger`
           return `${subject} utanför 1000-8999 och kan inte ta emot belopp i balans- och resultatrapporterna. Välj ett konto i 1000-8999 i kontomappningen och försök igen (observationskonton i klass 9 hör hemma på 2999 OBS-konto).`

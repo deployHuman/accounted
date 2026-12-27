@@ -111,14 +111,14 @@ const DEPRECIATION_VOUCHER: MappedRefusal = {
   code: 'JOURNAL_ENTRY_DELETE_BLOCKED_BY_REGISTER',
   register: 'depreciation',
   sv: 'Verifikatet bokför en avskrivning i anläggningsregistret och kan inte raderas. Gör en rättelse (storno) i stället.',
-  en: 'This voucher posts a depreciation in the fixed asset register and cannot be deleted. Make a correction (storno) instead.',
+  en: 'This voucher books a depreciation in the fixed asset register and cannot be deleted. Make a correction (storno) instead.',
   remediation: STORNO,
 }
 const DISPOSAL_VOUCHER: MappedRefusal = {
   code: 'JOURNAL_ENTRY_DELETE_BLOCKED_BY_REGISTER',
   register: 'disposal',
   sv: 'Verifikatet bokför en avyttring i anläggningsregistret och kan inte raderas. Gör en rättelse (storno) i stället.',
-  en: 'This voucher posts a disposal in the fixed asset register and cannot be deleted. Make a correction (storno) instead.',
+  en: 'This voucher books a disposal in the fixed asset register and cannot be deleted. Make a correction (storno) instead.',
   remediation: STORNO,
 }
 const ACCRUAL_RELEASE_VOUCHER: MappedRefusal = {
@@ -142,7 +142,7 @@ const PAYROLL_VOUCHER: MappedRefusal = {
   code: 'JOURNAL_ENTRY_DELETE_BLOCKED_BY_REGISTER',
   register: 'payroll',
   sv: 'Verifikatet bokför en lönekörning och kan inte raderas. Använd Korrigera lönekörning (storno) på lönekörningen i stället.',
-  en: 'This voucher posts a payroll run and cannot be deleted. Use Correct payroll run (storno) on the payroll run instead.',
+  en: 'This voucher books a payroll run and cannot be deleted. Use Correct payroll run (storno) on the payroll run instead.',
   remediation: {
     description:
       "Correct the payroll run as a whole: gnubok_correct_salary_run, or POST /api/v1/companies/{companyId}/salary-runs/{id}/correct (Korrigera lönekörning in the dashboard), reverses all of the run's verifikat together. Do not reverse one of them on its own.",
@@ -195,7 +195,7 @@ const PAYROLL_RUN_WITH_LATE_PAY_INPUTS: MappedRefusal = {
 const DOCUMENT_ON_TRANSACTION: MappedRefusal = {
   code: 'DOCUMENT_DELETE_BLOCKED_BY_TRANSACTION',
   register: 'bank_transaction',
-  sv: 'Underlaget är kopplat till en banktransaktion och kan inte tas bort. Koppla bort det från transaktionen först.',
+  sv: 'Underlaget är kopplat till en banktransaktion och kan inte tas bort. Koppla det från transaktionen först.',
   en: 'The document is attached to a bank transaction and cannot be deleted. Detach it from the transaction first.',
   remediation: {
     description:

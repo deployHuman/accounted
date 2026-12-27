@@ -316,7 +316,7 @@ Example response `200`:
 ### `POST /api/v1/companies/{companyId}/bank-feed/invites`
 
 **Send the company's firmatecknare a link to connect the bank with BankID, without an Accounted login.**
-`scope:transactions:bank_invite · risk:medium · idempotent · dry-run`
+`scope:transactions:bank_invite|transactions:write · risk:medium · idempotent · dry-run`
 
 Creates a signed link, valid 7 days, that opens the Koppla banken flow for this company at /koppla/<token> without a login: the firmatecknare picks the bank (or gets the one named), signs the consent with BankID and chooses the accounts; the link is consumed when the accounts are selected. With recipient_email the link is mailed (template bank_connect_invite); the URL is answered either way for the sender to pass on. Owners and admins only.
 
@@ -1372,7 +1372,7 @@ Accepts a SIE4 file (CP437 / Windows-1252 / UTF-8 auto-detected, up to 50 MB) as
 - The operation can take 1-5 minutes for multi-year files. The HTTP response returns immediately with operation_id; poll /operations/{id} every ~2s for status.
 - Chunks are visible while importing. Filing and export are held until completion. Undo uses batch storno and retains accounting history.
 - options (a JSON string field) takes createFiscalPeriod, importOpeningBalances, importTransactions, updateAccountNames (each default true), voucherSeries (for vouchers the file gives no series; default B, as the dashboard), openingBalanceSeries (default: a series the file does not use), markImportedNoDocRequired (default false), onlyUsedAccounts (default false; true leaves out the BAS accounts with no balance and no voucher line in the file, while the file's own non-BAS accounts are still created and the archived file keeps everything), onExistingPeriod (block, replace or append), supersedesImportId, includePossibleDuplicates, seriesMap and confirmOrgNumberMismatch; any other key is 400.
-- Account mappings are generated server-side from the file's #KONTO records (plus stored per-company overrides), by the same rules as the dashboard upload: a class 9 account carrying amounts is mapped to 2999 OBS-konto, also over a stored class 9 mapping, except one a person chose in the dashboard for a file where the chosen class 9 accounts net to zero over the fiscal year and have no opening balance. By default the file's account names are carried into the chart, renaming existing accounts whose names differ: pass options.updateAccountNames=false to keep BAS default names.
+- Account mappings are generated server-side from the file's #KONTO records (plus stored per-company overrides), by the same rules as the dashboard upload: a class 9 account carrying amounts is mapped to 2999 OBS-konto, also over a stored class 9 mapping, except one a person chose in the dashboard, which is kept when the file has no opening balance on it and the class 9 accounts chosen net to zero, or to what all of the file's class 9 does (choosing all of them always holds). When that leaves an amount on class 9 for the year, the warnings name it, in a dry run too. By default the file's account names are carried into the chart, renaming existing accounts whose names differ: pass options.updateAccountNames=false to keep BAS default names.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -4873,7 +4873,7 @@ Clears the transaction's document pin and releases the inbox item matched to it,
 Response `200`:
 ```ts
 {
-  data: { transaction_id: string, document_id: unknown, detached_document_id: string | null },
+  data: { transaction_id: string, document_id: null, detached_document_id: string | null },
   meta: {
     request_id: string,
     api_version: string,

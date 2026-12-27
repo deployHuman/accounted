@@ -100,9 +100,7 @@ Request body:
 
 Example request:
 ```json
-{
-  "collected_payment_id": "8a2b…"
-}
+{}
 ```
 
 Response `200`:
@@ -262,7 +260,6 @@ Request body:
 Example request:
 ```json
 {
-  "settlement_id": "5c1e…",
   "lines": [
     {
       "position": 1,
@@ -317,7 +314,7 @@ Example response `200`:
 **List invoices for a company.**
 `scope:invoices:read · risk:low · idempotent`
 
-Cursor-paginated invoice list ordered by created_at DESC, id ASC (newest-registered first; the `invoice_date` column is the business date and is filterable via ?date_from / ?date_to but is not the sort key). Includes the customer name inline; pass ?expand=customer for the full customer record, ?expand=items for line items.
+Cursor-paginated invoice list ordered by created_at DESC, id ASC (newest-registered first; the `invoice_date` column is the business date and is filterable via ?date_from / ?date_to but is not the sort key). Includes the customer name inline; pass ?expand=customer for the main fields of the customer card, ?expand=items for line items.
 
 **Use when:** You need to enumerate invoices for a company: for AR reporting, payment matching, or building an invoice dashboard.
 **Do not use for:** Fetching a single invoice you already know the id of: use GET /api/v1/companies/{companyId}/invoices/{id}. Supplier invoices are a different resource (supplier-invoices).
@@ -352,7 +349,7 @@ Cursor-paginated invoice list ordered by created_at DESC, id ASC (newest-registe
 Response `200`:
 ```ts
 {
-  data: { id: string, handle?: string, invoice_number: string | null, external_invoice_number: string | null, is_self_billed: boolean, customer_id: string, customer_name: string, invoice_date: string, due_date: string, status: "draft" | "sent" | "paid" | "partially_paid" | "overdue" | "cancelled" | "credited" | "written_off", document_type: "invoice" | "proforma" | "delivery_note" | "quote", valid_until: string | null, quote_status: "open" | "accepted" | "declined" | "expired" | null, currency: string, subtotal: number, vat_amount: number, total: number, amount_to_pay: number, ore_rounding_amount: number, remaining_amount: number, payment_reference: string | null, payment_reference_type: "ocr" | "invoice_number" | null, reminder_level: number | null, reminder_sent_at: string | null, reminder_count: number, paid_at: string | null, created_at: string, updated_at: string }[],
+  data: { id: string, handle?: string, invoice_number: string | null, external_invoice_number: string | null, is_self_billed: boolean, customer_id: string, customer_name: string, invoice_date: string, due_date: string, status: "draft" | "sent" | "paid" | "partially_paid" | "overdue" | "cancelled" | "credited" | "written_off", document_type: "invoice" | "proforma" | "delivery_note" | "quote", valid_until: string | null, quote_status: "open" | "accepted" | "declined" | "expired" | null, currency: string, subtotal: number, vat_amount: number, total: number, amount_to_pay: number, ore_rounding_amount: number, remaining_amount: number, payment_reference: string | null, payment_reference_type: "ocr" | "invoice_number" | null, reminder_level: number | null, reminder_sent_at: string | null, reminder_count: number, paid_at: string | null, created_at: string, updated_at: string, customer?: { id: string, name: string, customer_type: string, email: string | null, country: string | null, archived_at: string | null }, items?: { id: string, sort_order: number | null, description: string, quantity: number | null, unit: string | null, unit_price: number | null, line_total: number | null, vat_rate: number, vat_amount: number, created_at: string }[] }[],
   meta: {
     request_id: string,
     api_version: string,
@@ -411,7 +408,7 @@ Example response `200`:
 ### `POST /api/v1/companies/{companyId}/invoices`
 
 **Create a draft invoice, proforma, or delivery note.**
-`scope:invoices:draft · risk:medium · idempotent · dry-run · reversible`
+`scope:invoices:draft|invoices:write · risk:medium · idempotent · dry-run · reversible`
 
 Creates an invoice in draft status. The F-series invoice_number is allocated atomically on the first send action (PR-B-2b). Per-item VAT rates are validated against the customer's allowed rates (mixed-rate invoices supported). Non-SEK invoices are converted to SEK at the Riksbanken exchange rate fetched at create time. An invoice can state its own VAT treatment (vat_treatment, delivery_country for goods shipped abroad: export ruta 36, intra-EU supply ruta 35; reverse_charge_domestic for construction services, ruta 41; outside_scope for a räntefaktura's dröjsmålsränta, no ruta) instead of the customer's, validated against the legal preconditions, or be made under the company's VAT registration in another country (vat_registration_id). Supports skattereduktion lines (items[].deduction_type = "rot"|"rut"|"gron_teknik" with invoice-level deduction_personnummer + deduction_housing_designation, or deduction_apartment_number + deduction_brf_org_number for bostadsrätt), article linkage (items[].article_id + optional revenue_account override from the artikelregister), and project/cost-centre tagging (default_dimensions / items[].dimensions). Idempotent (mandatory Idempotency-Key). Dry-runnable: the preview returns the validated would-be invoice + items with computed totals; no journal entry is involved at draft stage (posting happens on :send). Set is_self_billed=true (with external_invoice_number + received_date) to instead register a received self-billing invoice (mottagen självfaktura, ML 17 kap 15§): a sale booked immediately with the counterparty's number, not a draft.
 
@@ -624,7 +621,10 @@ Response `200`:
     reminder_sent_at?: string | null,
     reminder_count?: number,
     paid_at: string | null,
-    created_at: string
+    created_at: string,
+    customer: { id: string, name: string, customer_type: string, email: string | null, phone: string | null, address_line1: string | null, address_line2: string | null, postal_code: string | null, city: string | null, address_state: string | null, country: string | null, org_number: string | null, vat_number: string | null, vat_number_validated: boolean, default_payment_terms: number | null, notes: string | null, archived_at: string | null, created_at: string, updated_at: string } | null,
+    items?: { id: string, sort_order: number | null, line_type: string, description: string, quantity: number | null, unit: string | null, unit_price: number | null, discount_percent: number, amount_only: boolean, line_total: number | null, vat_rate: number, vat_amount: number, article_id: string | null, article_number: string | null, revenue_account: string | null, vat_account: string | null, deduction_type: string | null, deduction_amount: number, labor_hours: number | null, work_type: string | null, housing_designation: string | null, apartment_number: string | null, brf_org_number: string | null, accrual_period_start: string | null, accrual_period_end: string | null, accrual_balance_account: string | null, dimensions: Record<string, string>, sales_order_item_id: string | null, created_at: string }[],
+    payments?: { id: string, payment_date: string, amount: number, currency: string | null, exchange_rate: number | null, exchange_rate_difference: number | null, journal_entry_id: string | null, transaction_id: string | null, notes: string | null, created_at: string }[]
   },
   meta: {
     request_id: string,
@@ -676,7 +676,7 @@ Example response `200`:
 ### `PATCH /api/v1/companies/{companyId}/invoices/{id}`
 
 **Update a draft invoice (metadata fields, optionally replacing line items).**
-`scope:invoices:draft · risk:low · idempotent · dry-run · reversible`
+`scope:invoices:draft|invoices:write · risk:low · idempotent · dry-run · reversible`
 
 Partial update for invoices in draft status. Allowed fields: invoice_date, due_date, delivery_date, your_reference, our_reference, notes, default_dimensions (project/cost-centre tags, e.g. {"6":"P001"}; replaces the whole bag), vat_treatment + delivery_country (the per-invoice VAT treatment) and vat_registration_id (a VAT registration in another country), same rules as POST /invoices, and an optional items array. When items is present, it fully REPLACES the draft's line items and subtotal / VAT / total are recomputed against the invoice's existing customer (same validation as POST /invoices); when omitted, items and totals are unchanged. customer_id, currency, and document_type are immutable: replace those by deleting the draft and recreating it. Returns 409 INVOICE_UPDATE_NOT_DRAFT if the invoice is no longer in draft status. Idempotent and dry-runnable.
 
@@ -705,10 +705,10 @@ Request body:
 {
   invoice_date?: string,
   due_date?: string,
-  delivery_date?: string | unknown,
-  your_reference?: string | unknown,
-  our_reference?: string | unknown,
-  notes?: string | unknown,
+  delivery_date?: string | null,
+  your_reference?: string | null,
+  our_reference?: string | null,
+  notes?: string | null,
   delivery_address?: {
     name?: string | null,
     address_line1?: string | null,
@@ -718,7 +718,7 @@ Request body:
     country?: string | "" | null
   } | null,
   default_dimensions?: Record<string, string>,
-  payment_cash_account_id?: string | unknown,
+  payment_cash_account_id?: string | null,
   qr_mode?: "auto" | "bank_app" | "swish" | "payment_link" | "none" | null,
   vat_treatment?: "standard" | "export" | "reverse_charge" | "reverse_charge_domestic" | "outside_scope" | null,
   delivery_country?: string | null,
@@ -916,7 +916,7 @@ Example response `200`:
 ### `POST /api/v1/companies/{companyId}/invoices/{id}/attachments`
 
 **Attach archived documents to a draft customer invoice, to be emailed with it after its PDF.**
-`scope:invoices:draft · risk:low · idempotent · dry-run · reversible`
+`scope:invoices:draft|invoices:write · risk:low · idempotent · dry-run · reversible`
 
 Attaches each document in the order given; a document already attached stays once, so a repeat is harmless. Sends nothing: the invoice stays a draft to be checked and sent later. Answers the invoice's whole attachment list. Only a draft that has never been emailed takes changes: on any other invoice the call is 409 INVOICE_ATTACHMENTS_FIXED and nothing changes. Dry-runnable.
 
@@ -994,7 +994,7 @@ Example response `200`:
 ### `DELETE /api/v1/companies/{companyId}/invoices/{id}/attachments/{documentId}`
 
 **Take one attached file off a draft customer invoice before it is sent.**
-`scope:invoices:draft · risk:low · idempotent · dry-run · reversible`
+`scope:invoices:draft|invoices:write · risk:low · idempotent · dry-run · reversible`
 
 Removes only the attachment: the document stays in the archive like any other upload. Only a draft that has never been emailed takes changes: on any other invoice the call is 409 INVOICE_ATTACHMENTS_FIXED and nothing changes. Dry-runnable.
 
@@ -1290,7 +1290,6 @@ Request body:
 Example request:
 ```json
 {
-  "invoice_id": "7d1e…",
   "expected_remaining": 12500,
   "start_step": "collection"
 }
@@ -1374,7 +1373,6 @@ Request body:
 Example request:
 ```json
 {
-  "invoice_id": "7d1e…",
   "action": "pause",
   "until": "2026-11-01"
 }
@@ -2725,7 +2723,7 @@ Example response `200`:
 ### `POST /api/v1/companies/{companyId}/invoices/bulk-create`
 
 **Create up to 50 draft invoices in one call (partial-success).**
-`scope:invoices:draft · risk:medium · idempotent · dry-run · reversible`
+`scope:invoices:draft|invoices:write · risk:medium · idempotent · dry-run · reversible`
 
 Bulk-creation endpoint. Each invoice in the request array is validated and inserted independently. By default, individual failures do not roll back successes: the response carries a per-item results array with ok/error markers and a summary. Idempotent (the whole batch is keyed by the single Idempotency-Key). Dry-runnable.
 

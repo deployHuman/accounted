@@ -1845,6 +1845,13 @@ export interface SupplierInvoice {
    * narrow selects do not carry it.
    */
   reverse_charge_kind?: SupplierInvoiceReverseChargeKind | null
+  /**
+   * The VAT registration in another country the purchase is reported under and
+   * its kind there (migration 20261224014507). Null = the Swedish number. Goes
+   * with vat_treatment 'foreign_registration' and never with reverse_charge.
+   */
+  vat_registration_id?: string | null
+  registration_purchase?: import('@/lib/bookkeeping/registration-purchases').RegistrationPurchase | null
 
   payment_reference: string | null
   /**
@@ -1947,6 +1954,12 @@ export interface SupplierInvoiceItem {
   // absent, pre-migration fixtures) deducts all of it. Only read on a
   // reverse-charge invoice (reverseChargeDeductionShareOf).
   reverse_charge_deduction_share?: number | null
+  // On a purchase reported under a VAT registration in another country: the
+  // account the row's deductible VAT is debited on, and the one the VAT the
+  // company itself owes (reverse_charge_rate of line_total) is credited on.
+  // Null on every other row.
+  vat_account?: string | null
+  self_assessed_vat_account?: string | null
 
   // Periodisering: when set, the registration entry debits
   // accrual_balance_account instead of account_number, and an
@@ -3170,6 +3183,12 @@ export interface IncomeStatementReport {
   ovriga_rorelseintakter?: number
   /** Operating result before finansiella poster: total_revenue - total_expenses. */
   rorelseresultat?: number
+  /**
+   * BAS class 9 in the result's sign, which net_result leaves out, and
+   * net_result with it. Only when class 9 is not zero
+   * (lib/reports/internal-accounting.ts).
+   */
+  internal_accounting?: { amount: number; result: number }
   /** Which accounts each figure sums, returned so callers never guess. */
   definitions?: Record<string, { accounts: string; definition: string }>
   period: { start: string; end: string }
@@ -3182,17 +3201,20 @@ export interface BalanceSheetSection {
 }
 
 /**
- * A non-latest fiscal year whose P&L (class 3-8) does not net to zero: its
- * result was never booked into equity (omföring av årets resultat saknas).
- * The next derived opening balance carries it on the form's closing account
+ * A non-latest fiscal year whose accounts outside the balance sheet do not net
+ * to zero: its result was never booked into equity (omföring av årets resultat
+ * saknas), or it was closed without its class 9 (class_9_only). The next
+ * derived opening balance carries it on the form's closing account
  * (prior_opening_balance_lines), so it no longer shows as a balance-sheet
  * differens; the SIE import names these years.
  */
 export interface UntransferredResult {
   fiscal_period_id: string
   period_name: string
-  /** Class 3-8 net (credit-positive = profit), rounded to öre. */
+  /** What the accounts outside the balance sheet net to (credit-positive = profit), rounded to öre. */
   pl_net: number
+  /** The result is in equity: pl_net is class 9 alone, which the year was closed without. */
+  class_9_only?: true
 }
 
 /**
@@ -3306,6 +3328,12 @@ export interface ResultatrapportReport {
   }
   net_result_current: number
   net_result_prior: number
+  /**
+   * BAS class 9 in the report's sign, which the net result leaves out, and
+   * the net result with it. Only when class 9 is not zero in either period
+   * (lib/reports/internal-accounting.ts).
+   */
+  internal_accounting?: { current: number; prior: number; result_current: number; result_prior: number }
   period: { start: string; end: string }
   prior_period: { start: string; end: string } | null
   /** Omitted when the window holds no posted vouchers, or the report is dimension-filtered. */
@@ -4549,6 +4577,7 @@ export type YearEndBlockerCode =
   | 'UNEXPLAINED_VOUCHER_GAP'
   | 'SEQUENCE_COUNTER_BEHIND'
   | 'TRIAL_BALANCE_UNBALANCED'
+  | 'CLASS_9_NOT_ZERO'
   | 'CONTINUITY_MISMATCH'
   | 'NEXT_PERIOD_HAS_IB'
   | 'NEXT_PERIOD_LOCKED'
@@ -4627,6 +4656,8 @@ export interface YearEndPreview {
    * only, never a blocker: zero tax is legitimate with underskottsavdrag.
    */
   bolagsskattMissing: boolean
+  /** Why the year cannot be closed for what it holds outside classes 1-8 (uncarriedBalanceMessage), or null. */
+  uncarriedBalance: string | null
   /**
    * The second verifikat the close books: the omföring of the result off the
    * result account in the next period. Null when the form closes straight
