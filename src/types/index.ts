@@ -293,6 +293,11 @@ export interface UserUiState {
   // When this user answered Hem's offer of a weekly run, scheduled or not now,
   // keyed per company (companyId -> ISO timestamp, lib/worklist/hem-step).
   weekly_run_answered?: Record<string, string>
+  // The day and time this user last asked Claude to run every week, keyed per
+  // company (companyId -> choice, lib/agent-skills/routine.ts). What was asked
+  // for, never proof that it runs: Claude holds the schedule, and a run is seen
+  // when it reaches Accounted (lib/agent-skills/unattended-run.ts).
+  weekly_run_choice?: Record<string, { day: string; time: string }>
   // The newest mailed file this user has seen not saved, keyed per company
   // (companyId -> ISO timestamp of its arrival, lib/inkorg/unsaved-arrivals):
   // the line at the top of Inkommande shows only what came in after it.
@@ -2027,6 +2032,16 @@ export interface InvoicePayment {
 }
 
 // Invoice
+/** One of several buyers sharing an invoice's skattereduktion (invoices.deduction_buyers). */
+export interface StoredDeductionBuyer {
+  id: string
+  name: string
+  personnummer_encrypted: string
+  personnummer_last4: string
+  /** The buyer's part in basis points; null on every buyer when they share equally. */
+  share_bp: number | null
+}
+
 export interface Invoice {
   id: string
   user_id: string
@@ -2194,6 +2209,10 @@ export interface Invoice {
   deduction_total?: number
   deduction_personnummer_encrypted?: string | null
   deduction_personnummer_last4?: string | null
+  // Two or more buyers who share the deduction, each with their own part; the
+  // two columns above are then null (lib/invoices/deduction-buyers-stored.ts).
+  // Null for one buyer, absent on a row read before the column existed.
+  deduction_buyers?: StoredDeductionBuyer[] | null
   // The part of `deduction_total` Skatteverket refused and that was moved
   // back onto the customer by a rot_rut_reclaim voucher (debit 1510 / credit
   // 1513). The document keeps its printed deduction; the customer share is
@@ -3973,6 +3992,11 @@ export interface InboxChannelContext {
    * is never moved again.
    */
   filed_from_company_id?: string | null
+  /**
+   * When the one-time re-check of older open items claimed this one
+   * (invoice-inbox lib/recheck-open-mail.ts): it is never re-checked again.
+   */
+  rechecked_at?: string | null
   mail_provider?: 'gmail' | 'microsoft' | null
   mail_subject?: string | null
   mail_from?: string | null
@@ -4321,6 +4345,15 @@ export interface VatDeclaration {
    * is not negative, or on a response from an older deploy.
    */
   negativeVinstmarginal?: number
+  /**
+   * Verifikat of the period that book the price of one of its asset sales on a
+   * försäljningskonto as well, without moms: ruta 05 has the price from the
+   * asset register already. `reversedElsewhere`: its storno is dated in another
+   * period. Changes no figure, feeds SALES_OUTPUT_VAT_SHORTFALL.
+   * Produced by `fetchAssetSalesBookedTwice()` (lib/reports/vat-declaration.ts),
+   * never by hand; absent when there are none.
+   */
+  assetSalesBookedTwice?: Array<{ voucher: string; amount: number; reversedElsewhere?: true }>
   /**
    * Förenklad vinstmarginalbeskattning (ML 2023:200 20 kap. 14 and 15 §§), for
    * a company with accounts in ruta 07: its answer whether it applies it
@@ -5705,6 +5738,10 @@ export interface InvoiceExtractionResult {
     // On a credit note: the number of the invoice it credits (ML 17 kap
     // 22 § requires the reference). Optional: older readings lack it.
     creditedInvoiceNumber?: string | null
+    // The buyer's own purchase order number, when the document says it is the
+    // buyer's (EN 16931 BT-13): what matches the invoice to a purchase. Never
+    // the seller's order number. Optional: older readings lack it.
+    purchaseOrderNumber?: string | null
   }
   lineItems: ExtractedInvoiceLineItem[]
   totals: {
@@ -5766,10 +5803,18 @@ export interface InvoiceExtractionResult {
 
 export interface ExtractedInvoiceLineItem {
   description: string
+  /**
+   * What the supplier of an e-invoice wrote about the line beside its name,
+   * which is `description`: the phone number a fee is for. For reading only.
+   * The words that sort a document or choose an account are read off the name.
+   */
+  itemDescription?: string | null
   quantity: number
   unitPrice: number | null
   lineTotal: number
   vatRate: number | null
+  /** The seller's number for the article (BT-155), or the EAN when the line has only that. Older readings lack it. */
+  articleNumber?: string | null
   accountSuggestion: string | null
   suggestedTemplateId?: string
 }
@@ -6160,6 +6205,8 @@ export interface SalaryLineItem {
   sort_order: number
   /** The registered utlägg an expense_reimbursement line repays (#2331). */
   source_expense_claim_id?: string | null
+  /** The körjournal trips a mileage line pays (claimed and freed with the line). */
+  source_mileage_trip_ids?: string[] | null
   /** Engångsskatt percentage (migration 20260919120200); null = taxed by the monthly table. */
   one_off_tax_percent?: number | null
   /** Engine provenance (migration 20260919120000): 'vacation_compensation' on the

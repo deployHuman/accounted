@@ -2229,6 +2229,16 @@ const MATCH_SI: Record<string, StructuredErrorEntry> = {
     message_sv: 'Leverantörsfakturan har redan slutbetalats av en annan förfrågan.',
     message_en: 'Supplier invoice has already been fully paid or is no longer matchable.',
   },
+  // Another payment reached the invoice between the read and the write, and it
+  // is not paid in full: nothing of this match was kept.
+  MATCH_SI_INVOICE_CHANGED: {
+    httpStatus: 409,
+    message_sv:
+      'Leverantörsfakturan fick en annan betalning samtidigt, så matchningen sparades inte. Ladda om sidan och matcha igen.',
+    message_en:
+      'Another payment reached the supplier invoice at the same time, so this match was not saved. Read the invoice and match again.',
+    retryable: true,
+  },
   MATCH_SI_DUPLICATE_PAYMENT: {
     httpStatus: 409,
     message_sv: 'Den här transaktionen är redan matchad mot leverantörsfakturan.',
@@ -4124,6 +4134,11 @@ const INVOICE: Record<string, StructuredErrorEntry> = {
     message_sv: 'Dokumenttypen kan inte ändras på en offert, en följesedel eller ett dokument som redan har fått nummer: numret hör till serien. Skapa ett nytt dokument i stället.',
     message_en: 'The document type of a quote, a delivery note or an already numbered document cannot change: its number belongs to that series. Create a new document instead.',
   },
+  INVOICE_UPDATE_ONE_OFF_LINE_NEEDS_INVOICE: {
+    httpStatus: 409,
+    message_sv: 'Utkastet skapades med en engångsrad från en återkommande faktura och kan inte bli en proforma: raden skulle då komma med igen på nästa faktura. Skicka utkastet som faktura i stället.',
+    message_en: 'The draft was created with a one-off line from a recurring invoice and cannot become a proforma: the line would then be on the next invoice again. Send the draft as an invoice instead.',
+  },
   INVOICE_PAYMENT_CONFIRMATION_NOT_PAID: {
     httpStatus: 409,
     message_sv:
@@ -4275,8 +4290,8 @@ const INVOICE: Record<string, StructuredErrorEntry> = {
   },
   CREDIT_NOTE_REFUND_RACE: {
     httpStatus: 409,
-    message_sv: 'Kreditfakturan ändrades samtidigt (en annan återbetalning registrerades). Ladda om och försök igen.',
-    message_en: 'The credit note changed concurrently (another refund was recorded). Reload and retry.',
+    message_sv: 'Kreditfakturan ändrades samtidigt (en annan återbetalning registrerades, eller krediten användes på en annan faktura). Ladda om och försök igen.',
+    message_en: 'The credit note changed concurrently (another refund was recorded, or its credit was used on another invoice). Reload and retry.',
   },
   INVOICE_DELETE_NOT_DRAFT: {
     httpStatus: 400,
@@ -6314,6 +6329,12 @@ const VAT_REGISTRATION: Record<string, StructuredErrorEntry> = {
       description: 'List the registrations with GET /vat/registrations or gnubok_list_vat_registrations.',
       tool: 'gnubok_list_vat_registrations',
     },
+  },
+  VAT_REGISTRATION_REPORT_FAILED: {
+    httpStatus: 500,
+    message_sv: 'Momsen för registreringen kunde inte räknas fram. Försök igen.',
+    message_en: 'The VAT figures of the registration could not be worked out. Try again.',
+    retryable: true,
   },
   VAT_REGISTRATION_EXISTS: {
     httpStatus: 409,
@@ -10957,6 +10978,19 @@ const SALARY: Record<string, StructuredErrorEntry> = {
     message_sv: 'Endast utkast (draft) kan uppdateras.',
     message_en: 'Only draft salary runs can be patched.',
   },
+  // A correction whose pay is filed at Skatteverket, moved to another payout
+  // month (lib/salary/agi/correction-payout-month.ts).
+  SALARY_CORRECTION_PAYOUT_MONTH_FILED: {
+    httpStatus: 409,
+    message_sv:
+      'Lönen är redan deklarerad hos Skatteverket för månaden den ursprungliga körningen betalades ut. I en annan månad skulle den deklareras en gång till. Låt utbetalningsdagen stå kvar i samma månad. Betalades lönen ut i en annan månad: ta bort de anställda från rättelsen och ta fram arbetsgivardeklarationen igen, så tas uppgifterna bort hos Skatteverket. Lägg sedan lönen i körningen för månaden den betalades ut.',
+    message_en:
+      'The pay is already declared to Skatteverket for the month the original run was paid out. In another month it would be declared a second time. Keep the payment date in the same month. If the pay went out in another month: remove the employees from the correction and generate the employer declaration again, which withdraws the figures at Skatteverket. Then put the pay in the run of the month it was paid out.',
+    remediation: {
+      description:
+        "details.filed_period is the month the pay is declared in. A correction replaces that month's individuppgifter only while it is paid out in the same month.",
+    },
+  },
   // Kontantprincipen guard: AGI derives its redovisningsperiod from the run's
   // period_year/period_month while the verifikat books on payment_date, so a
   // payment date outside the period month would declare the salary in the
@@ -12414,9 +12448,9 @@ const LINK_INVOICE_VOUCHER: Record<string, StructuredErrorEntry> = {
   LINK_VOUCHER_FULLY_ALLOCATED: {
     httpStatus: 409,
     message_sv:
-      'Verifikationens belopp är redan kopplat till andra fakturor och har inget kvar. Välj en annan verifikation.',
+      'Verifikationens belopp är redan använt: det är kopplat till andra fakturor eller återbetalat till kunden. Välj en annan verifikation.',
     message_en:
-      'The voucher\'s settlement amount (the 151x credit, or the 19xx debit on kontantmetoden) is already used by payment rows for other invoices; nothing is left to settle this one. Pick a different voucher.',
+      'The voucher\'s settlement amount (the 151x credit, or the 19xx debit on kontantmetoden) is already used by payment rows for other invoices (details.already_linked), or paid back to the customer when it is a credit note\'s own verifikat (details.refunded); nothing is left to settle this one. Pick a different voucher.',
   },
   LINK_VOUCHER_AMOUNT_EXCEEDS_VOUCHER: {
     httpStatus: 400,
@@ -12703,6 +12737,15 @@ const LINK_SI_VOUCHER: Record<string, StructuredErrorEntry> = {
       'Fakturan är en kredit, och verifikationen krediterar inget leverantörsskuldskonto (244x). Välj verifikationen där leverantören betalade tillbaka (debet bank, kredit 2440) eller där krediten räknades av mot en annan betalning.',
     message_en:
       'The invoice is a credit, and the voucher does not credit any accounts-payable account in the 244x range. Pick the entry where the supplier paid the money back (Dr bank / Cr 2440) or where the credit was set off against another payment.',
+  },
+  // The registration verifikat of a supplier's credit kept as an invoice of
+  // its own (below zero): set off, never linked (20261227193710).
+  LINK_SI_VOUCHER_OPEN_CREDIT: {
+    httpStatus: 409,
+    message_sv:
+      'Verifikationen är en kredit från leverantören som ligger som en egen faktura. Öppna krediten och välj Kvitta, så räknas den av mot den här fakturan.',
+    message_en:
+      'The voucher registers a supplier credit that is kept as a supplier invoice of its own (below zero), with its own open balance. Set the credit off against this invoice instead: linking its registration would pay the invoice and leave the credit open to be used again.',
   },
   // NO_BANK_CREDIT and CUTOFF_ALREADY_POSTED only arise on the kontantmetod
   // side (19xx credit): see supplier_invoice_settlement_side, migration
@@ -13429,6 +13472,11 @@ const SKATTEVERKET: Record<string, StructuredErrorEntry> = {
     message_en:
       'This company keeps its skattekonto outside the books, so events on it are not booked from here. Book the payments to and from Skatteverket from the bank. To run the skattekonto in the books, change it under Settings → Sources → Skatteverket.',
     retryable: false,
+    remediation: {
+      description:
+        'Do not reconcile, book, match or link the skattekonto for this company. Its rows can still be read, for example to see whether a payment to Skatteverket arrived or whether a charge was moms or preliminärskatt: gnubok_list_reconciliation_items with account_key "skattekonto" lists them read-only.',
+      tool: 'gnubok_list_reconciliation_items',
+    },
   },
   // A company whose legal form may not keep the skattekonto outside the books
   // asked to (only an enskild firma may).
@@ -14579,6 +14627,16 @@ const DIMENSION: Record<string, StructuredErrorEntry> = {
     httpStatus: 409,
     message_sv: 'Bokföringsmetoden kan inte bytas medan obetalda fakturor saknar egen verifikation.',
     message_en: 'The accounting method cannot change while open customer or supplier invoices have no verifikat of their own: after the switch their payment would book the sale or purchase twice, or never. Book them, or link them to the verifikat that booked them, first.',
+  },
+  ACCOUNTING_METHOD_CHANGE_CUTOFF_PENDING: {
+    httpStatus: 409,
+    message_sv: 'Bokföringsmetoden kan inte bytas förrän bokslutsavgränsningen för det avslutade räkenskapsåret är bokförd.',
+    message_en: 'The accounting method cannot change while an ended fiscal year that is still open lacks its kontantmetod cut-off: invoices of that year were booked by their payment in the next one, and only a company on kontantmetoden can move them back. details.years names the years and the invoices. Book the cut-off (gnubok_post_kontantmetod_cutoff), then change the method. A correction reason does not answer it.',
+  },
+  ACCOUNTING_METHOD_CHANGE_ROT_RUT_PENDING: {
+    httpStatus: 409,
+    message_sv: 'Bokföringsmetoden kan inte bytas medan Skatteverkets del av en betald ROT- eller RUT-faktura inte är bokförd.',
+    message_en: 'The accounting method cannot change while Skatteverket\'s share of a paid ROT/RUT invoice is not booked: under kontantmetoden its payout books that sale and its VAT, and after the change nothing would. details.invoices names them. Book the payout, then change the method. A correction reason does not answer it.',
   },
   BOOKKEEPING_LOCK_REOPENS_FILED_VAT: {
     httpStatus: 409,
@@ -16173,6 +16231,52 @@ const DB_CONFLICTS = {
       description:
         'The voucher of a committed K3 transition (BFNAR 2012:1 kap. 35) is corrected by storno, never deleted (BFL 5 kap. 5 §). Reverse it with gnubok_reverse_journal_entry: the transition is then open again (gnubok_get_k3_transition), its component splits can be changed or undone (gnubok_split_asset_at_k3_transition), and it is committed again with a new voucher (gnubok_commit_k3_transition).',
       tool: 'gnubok_reverse_journal_entry',
+    },
+  },
+  // 20261226230500 (trigger expense_payout_verifikat_restored): the storno of a
+  // payout of utlägg whose claims are unpaid again. Deleted, it would post the
+  // payout once more with no claim behind it, beside the payout that pays them
+  // next.
+  JOURNAL_ENTRY_DELETE_EXPENSE_PAYOUT_STORNO: {
+    httpStatus: 409,
+    message_sv:
+      'Stornot återförde en utbetalning av utlägg och kan inte raderas, eftersom utläggen är obetalda igen. Bokför utbetalningen på nytt i stället.',
+    message_en:
+      'This storno reversed a payout of expense claims and cannot be deleted, because the claims are unpaid again. Book the payout again instead.',
+    remediation: {
+      description:
+        'The claims the reversed payout paid are registered again. Pay them out in a new payout (gnubok_record_expense_payout) instead of deleting the storno.',
+      tool: 'gnubok_record_expense_payout',
+    },
+  },
+  // 20261227193720 (delete_last_voucher): the storno of a payment. It took the
+  // payment off the invoice and removed the payment row, so deleting it would
+  // bring the payment back with an invoice that still reads as unpaid.
+  JOURNAL_ENTRY_DELETE_PAYMENT_STORNO: {
+    httpStatus: 409,
+    message_sv:
+      'Stornot tog bort en betalning från fakturan och kan inte raderas, eftersom betalningen då skulle stå i bokföringen medan fakturan är obetald. Registrera betalningen på fakturan igen i stället.',
+    message_en:
+      'This storno took a payment off the invoice and cannot be deleted, because the payment would then be in the books while the invoice is unpaid. Register the payment on the invoice again instead.',
+    remediation: {
+      description:
+        'The invoice the reversed payment paid is open again and its bank transaction is unbooked. Match the bank transaction to the invoice again (gnubok_match_transaction_to_invoice), or mark the invoice as paid when there is no bank transaction, instead of deleting the storno.',
+      tool: 'gnubok_match_transaction_to_invoice',
+    },
+  },
+  // 20261227193720 (delete_last_voucher): the storno of a planenlig
+  // avskrivning whose year was depreciated again, or whose asset was removed
+  // or disposed of since. Otherwise the delete links the register row again.
+  JOURNAL_ENTRY_DELETE_DEPRECIATION_STORNO: {
+    httpStatus: 409,
+    message_sv:
+      'Stornot återförde en avskrivning och kan inte raderas, eftersom avskrivningen har bokförts på nytt eller tillgången har tagits bort eller avyttrats sedan dess. Stornot står kvar.',
+    message_en:
+      'This storno reversed a depreciation and cannot be deleted, because the depreciation was booked again, or the asset was removed or disposed of, since then. The storno stays.',
+    remediation: {
+      description:
+        'The reversed depreciation can no longer go back to the asset register. Leave the storno. If the year still needs depreciation for the asset, propose it again (gnubok_propose_annual_depreciation).',
+      tool: 'gnubok_propose_annual_depreciation',
     },
   },
   // 20261214161513 (delete_last_voucher, by spend_item_entry_delete_refusal):
@@ -17955,6 +18059,11 @@ const BOLAGET_CAPITAL: Record<string, StructuredErrorEntry> = {
     message_sv: 'Tillskottet eller återbetalningen finns redan i bokföringen. Inget bokförs en gång till. Gäller det ytterligare en betalning med samma belopp och dag, förhandsgranska igen och bokför den därifrån.',
     message_en: 'The contribution or repayment is in the ledger already. Nothing is booked a second time. If this is another payment of the same amount and day, preview it again and book it from there.',
     thrown_message_sv: true,
+  },
+  CONTRIBUTION_HAS_REPAYMENTS: {
+    httpStatus: 409,
+    message_sv: 'Tillskottet har återbetalningar i registret och kan inte tas bort. Ta bort dem först, om de också är registrerade som redan bokförda.',
+    message_en: 'The contribution has repayments in the register and cannot be removed. Remove them first, if they too are entered as already booked.',
   },
   CONTRIBUTION_APPEND_ONLY: {
     httpStatus: 409,

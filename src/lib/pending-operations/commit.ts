@@ -162,6 +162,7 @@ import {
 } from '@/lib/supplier-invoices/register-booked'
 import { bookCustomerBankMatch } from '@/lib/invoices/book-customer-bank-match'
 import { bankRowAlreadyBookedMessages } from '@/lib/errors/match-si-tx-already-booked'
+import { bookedPaymentsToLink, type BookedPaymentToLink } from '@/lib/invoices/booked-payment-link'
 import { findDuplicatePaymentCandidatesForInvoice } from '@/lib/invoices/duplicate-payment-candidates'
 import {
   linkSupplierInvoiceToVoucher,
@@ -191,6 +192,7 @@ import { requiresWebApproval, webOnlyRefusalCode } from '@/lib/pending-operation
 import { bookingReviewLimitCovers } from '@/lib/booking-review/operation-gate'
 import { stagedBookingReview } from '@/lib/pending-operations/staged-booking-review'
 import { invoiceLacksCustomer } from '@/lib/invoices/invoice-customer'
+import { storedDeductionBuyers, withDeductionBuyers } from '@/lib/invoices/deduction-buyers-stored'
 import { sendInvoiceToDigitalMailbox } from '@/lib/invoices/digital-mailbox-send'
 import { createDimensionValue } from '@/lib/dimensions/registry-service'
 import { SIEJobDatabaseError, SIEJobValidationError, submitSIEJob } from '@/lib/import/sie-jobs'
@@ -340,6 +342,7 @@ import type {
   CreateJournalEntryLineInput,
   JournalEntrySourceType,
   FiscalPeriod,
+  StoredDeductionBuyer,
 } from '@/types'
 import { hasEnded, todayIsoStockholm } from '@/lib/dates/iso'
 import { isCreditNoteDocument } from '@/lib/bookkeeping/credit-note-state'
@@ -2578,7 +2581,7 @@ async function commitUpdateInvoice(
   const { data: existing, error: fetchError } = await supabase
     .from('invoices')
     .select(
-      'id, status, invoice_number, journal_entry_id, is_self_billed, credited_invoice_id, quote_status, customer_id, document_type, invoice_date, due_date, delivery_date, currency, your_reference, our_reference, invoice_marking, notes, payment_link_url, payment_link_auto, ore_rounding, default_dimensions, deduction_personnummer_encrypted, deduction_personnummer_last4, vat_treatment_override, delivery_country, vat_registration_id',
+      'id, status, invoice_number, journal_entry_id, is_self_billed, credited_invoice_id, quote_status, customer_id, document_type, invoice_date, due_date, delivery_date, currency, your_reference, our_reference, invoice_marking, notes, payment_link_url, payment_link_auto, ore_rounding, default_dimensions, deduction_total, deduction_personnummer_encrypted, deduction_personnummer_last4, vat_treatment_override, delivery_country, vat_registration_id',
     )
     .eq('id', invoiceId)
     .eq('company_id', companyId)
@@ -2679,10 +2682,19 @@ async function commitUpdateInvoice(
     deduction_housing_designation: firstDeduction?.housing_designation ?? undefined,
     deduction_apartment_number: firstDeduction?.apartment_number ?? undefined,
     deduction_brf_org_number: firstDeduction?.brf_org_number ?? undefined,
+    // Sealed at staging; omitted keeps the draft's buyers.
+    deduction_buyers: changes.deduction_buyers,
     default_dimensions:
       changes.default_dimensions ??
       ((existing.default_dimensions as Record<string, string> | null) ?? {}),
     items: itemsInput,
+  }
+
+  let existingDeductionBuyers: StoredDeductionBuyer[] | null
+  try {
+    existingDeductionBuyers = storedDeductionBuyers(await withDeductionBuyers(supabase, companyId, existing))
+  } catch (buyersError) {
+    return readFailureKeepsPending(buyersError as { code?: string; message: string }, companyId, 'invoices')
   }
 
   const build = await buildInvoiceWriteData({
@@ -2699,6 +2711,7 @@ async function commitUpdateInvoice(
           last4: existing.deduction_personnummer_last4 ?? null,
         }
       : null,
+    existingDeductionBuyers,
     // A draft that stated its own VAT treatment (#2906) keeps it: this
     // operation does not carry the fields.
     existingVatOverride: storedVatOverride(existing),
@@ -2838,8 +2851,25 @@ async function commitMarkInvoicePaid(
       }
       if (candidates.length > 0) {
         // Reason-aware wording: a row that is already a verifikat must not be
-        // "matched" (that books the money twice); it must be corrected.
+        // "matched" (that books the money twice). When that verifikat is this
+        // payment, the invoice is linked to it; else it is corrected.
         const alreadyBooked = candidates.some((c) => c.match_reason === 'already_booked')
+        let toLink: BookedPaymentToLink[]
+        try {
+          toLink = await bookedPaymentsToLink(supabase, companyId, invoice as Invoice, candidates)
+        } catch (err) {
+          return readFailureKeepsPending(err, companyId, 'journal_entries')
+        }
+        if (toLink.length > 0) {
+          const named = toLink.map((v) => v.voucher).join(' eller ')
+          return {
+            error:
+              `Betalningen för faktura ${invoiceDisplayNumber(invoice)} ser redan ut att vara bokförd från banken, på verifikat ${named}. ` +
+              `Inget är dubbelbokfört: bokför inte betalningen igen och vänd inte verifikatet, utan koppla fakturan till det ` +
+              `(gnubok_link_invoice_to_voucher). Kör om med allow_duplicate=true bara om det verkligen är en separat betalning.`,
+            status: 409,
+          }
+        }
         return {
           error: alreadyBooked
             ? `Möjlig dubbelbokning: banktransaktionen som ser ut att vara betalningen för faktura ` +

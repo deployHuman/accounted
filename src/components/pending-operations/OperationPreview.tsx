@@ -28,6 +28,7 @@ import { ReadySupplierPaymentsPreview } from './ReadySupplierPaymentsPreview'
 import { ReconciliationMatchPreview, hasReconciliationMatchDetails } from './ReconciliationMatchPreview'
 import { PurchaseCategoryPreview } from './PurchaseCategoryPreview'
 import { VatRegistrationPreview } from './VatRegistrationPreview'
+import { WorkedDaysPreview, stagedWorkedDays } from './WorkedDaysPreview'
 import { SalaryPayeeList, stagedSalaryPayees } from '@/components/salary/SalaryPayeeList'
 import { SupplierPayeeList, stagedOrderPayees, stagedSupplierPayees } from '@/components/payments/SupplierPayeeList'
 import { PersonApprovalPayeeList, stagedPersonApproval } from '@/components/payments/PersonApprovalPayeeList'
@@ -338,6 +339,36 @@ function VatWarningLines({ data }: { data: Record<string, unknown> }) {
   )
 }
 
+/**
+ * The buyers who share the invoice's skattereduktion, as staged: who, the
+ * masked number and each one's kronor. The approver is the last to see them
+ * before each becomes a claim of their own to Skatteverket.
+ */
+function DeductionBuyerFacts({ data }: { data: Record<string, unknown> }) {
+  const t = useTranslations('pending')
+  const template = useIsTemplate()
+  const buyers = Array.isArray(data.deduction_buyers) ? (data.deduction_buyers as unknown[]) : []
+  const rows = buyers.filter((row): row is Record<string, unknown> => row != null && typeof row === 'object')
+  if (rows.length === 0) return null
+  return (
+    <div className={cn('space-y-1', !template && 'border-t-hairline pt-2')}>
+      <div className="text-xs text-muted-foreground">{t('preview_deduction_buyers')}</div>
+      <FactList>
+        {rows.map((buyer, index) => (
+          <Fact
+            key={index}
+            label={[buyer.name, buyer.personnummer_masked].filter(Boolean).map(String).join(', ')}
+            numeric
+            alignEnd
+          >
+            {money(buyer.amount, 'SEK')}
+          </Fact>
+        ))}
+      </FactList>
+    </div>
+  )
+}
+
 function InvoicePreview({ data, selfBilled = false }: { data: Record<string, unknown>; selfBilled?: boolean }) {
   const template = useIsTemplate()
   const t = useTranslations('pending')
@@ -353,6 +384,7 @@ function InvoicePreview({ data, selfBilled = false }: { data: Record<string, unk
           <InvoiceLineRows items={items} currency={(data.currency as string) || 'SEK'} />
         </div>
       )}
+      <DeductionBuyerFacts data={data} />
       {selfBilled && typeof data.posts_on_approval === 'boolean' && (
         <p className="text-muted-foreground">
           {t(data.posts_on_approval ? 'preview_self_billed_posts' : 'preview_self_billed_cash')}
@@ -698,6 +730,7 @@ function UpdateInvoicePreview({ data }: { data: Record<string, unknown> }) {
           <InvoiceLineRows items={newItems} currency={currency} />
         </div>
       )}
+      <DeductionBuyerFacts data={data} />
       {newItems && typeof data.total === 'number' && (
         <FactList className={cn(!template && 'border-t-hairline pt-2')}>
           <Fact label={t('preview_field.subtotal')} numeric alignEnd>{money(data.subtotal, currency)}</Fact>
@@ -1009,6 +1042,45 @@ function newAccrualFacts(data: Record<string, unknown>): Record<string, unknown>
   return { ...data, release_day: isAccruedBalanceAccount(direction, balanceAccount) ? 'last' : releaseDayCode(releaseDay) }
 }
 
+// Employees named on a payslip card outside the review panel; more are counted.
+const PAYSLIP_NAMES_COMPACT = 10
+
+// The order a salary run's facts are read in: which run, who, then from the
+// gross pay to the net pay. The database returns a stored preview's keys in an
+// order of its own. What is not named here (warnings, a voucher series) follows.
+const SALARY_RUN_FACT_ORDER = [
+  'salary_period',
+  'pay_day',
+  'employee_count',
+  'payslip_employees',
+  'employees_missing_email',
+  'total_gross',
+  'salary_tax',
+  'total_avgifter',
+  'rd_deduction_amount',
+  'regional_support_amount',
+  'avgifter_to_pay_amount',
+  'total_net',
+]
+
+// A salary run's proposal states the run in the payroll's own field names: the
+// month as one text or as two numbers, the payday, the run's totals and, for
+// payslips, one row per employee. They read here as the facts the approver
+// checks, under labels only a salary run uses (another preview's
+// payment_date or total_tax is not a payday or a skatteavdrag).
+function salaryRunFacts(data: Record<string, unknown>, detail: boolean): Record<string, unknown> {
+  const { period, period_year, period_month, payment_date, total_tax, recipients, ...rest } = data
+  const month =
+    period ?? (typeof period_year === 'number' && typeof period_month === 'number' ? `${period_year}-${String(period_month).padStart(2, '0')}` : null)
+  const names = (Array.isArray(recipients) ? recipients : []).flatMap((row) =>
+    isPlainObject(row) && typeof row.employee_name === 'string' && row.employee_name !== '' ? [row.employee_name] : [],
+  )
+  const facts: Record<string, unknown> = { ...rest, salary_period: month, pay_day: payment_date, salary_tax: total_tax }
+  if (detail || names.length <= PAYSLIP_NAMES_COMPACT) facts.payslip_employees = names
+  else facts.employee_count = names.length
+  return Object.fromEntries([...new Set([...SALARY_RUN_FACT_ORDER, ...Object.keys(facts)])].map((key) => [key, facts[key]]))
+}
+
 // Keys a staging tool adds about the change itself, beside the record it
 // stages (update_supplier's payment_details_changed): stated even when the
 // record's own fields are not.
@@ -1060,7 +1132,7 @@ const ENTRY_LIST_COMPACT = 3
 
 // Free text a person wrote: a value shaped like a uuid is still their text,
 // not a database handle, and the approver sees it like any other.
-const FREE_TEXT_FIELDS = new Set(['voucher_description'])
+const FREE_TEXT_FIELDS = new Set(['voucher_description', 'decision_note'])
 
 function isHandle(key: string, value: unknown): boolean {
   return !FREE_TEXT_FIELDS.has(key) && isUuid(value)
@@ -1235,6 +1307,8 @@ function RecurringSchedulePreview({ data, detail }: { data: Record<string, unkno
   const lines = changes.one_off_items
   const waiting = isPreviewInvoiceLines(current.one_off_items) ? current.one_off_items : []
   if (!isPreviewInvoiceLines(lines) || lines.length + waiting.length === 0) return <GenericPreview data={data} detail={detail} />
+  const before = String(current.currency ?? 'SEK')
+  const after = String(proposed.currency ?? before)
   const tags = (row: PreviewInvoiceLine) => Object.entries(row.dimensions ?? {}).map(([dim, code]) => `${dim}: ${code}`).sort()
   const priced = (row: PreviewInvoiceLine) => ({
     ...row,
@@ -1244,7 +1318,7 @@ function RecurringSchedulePreview({ data, detail }: { data: Record<string, unkno
       row.line_type === 'text' ? '' : [...(row.article_name ? [t('preview_line_article', { name: row.article_name })] : []), ...tags(row)].join(' · '),
   })
   // What the card shows of a line. A text row is its text: the rest is stored as zeroes.
-  const shown = (row: PreviewInvoiceLine) =>
+  const shown = (row: PreviewInvoiceLine, currency: string) =>
     JSON.stringify(
       row.line_type === 'text'
         ? ['text', row.description]
@@ -1253,6 +1327,7 @@ function RecurringSchedulePreview({ data, detail }: { data: Record<string, unkno
             row.quantity,
             row.unit,
             row.unit_price,
+            currency,
             row.vat_rate ?? null,
             Boolean(row.accrue_to_period),
             row.article_id ?? null,
@@ -1262,14 +1337,14 @@ function RecurringSchedulePreview({ data, detail }: { data: Record<string, unkno
   // A proposed line keeps one waiting line like it: of two alike, the second comes off.
   const unmatched = [...lines]
   const removed = waiting.filter((row) => {
-    const kept = unmatched.findIndex((line) => shown(line) === shown(row))
+    const kept = unmatched.findIndex((line) => shown(line, after) === shown(row, before))
     if (kept >= 0) unmatched.splice(kept, 1)
     return kept < 0
   })
-  const block = (label: string, rows: PreviewInvoiceLine[]) => (
+  const block = (label: string, rows: PreviewInvoiceLine[], currency: string) => (
     <div className="space-y-1">
       <div className="text-xs text-muted-foreground">{label}</div>
-      <InvoiceLineRows items={rows.map(priced)} currency={String(proposed.currency ?? current.currency ?? 'SEK')} />
+      <InvoiceLineRows items={rows.map(priced)} currency={currency} />
     </div>
   )
   return (
@@ -1278,8 +1353,8 @@ function RecurringSchedulePreview({ data, detail }: { data: Record<string, unkno
         <Fact label={t('preview_field.customer_name')}>{String(proposed.customer_name ?? current.customer_name ?? '')}</Fact>
       </FactList>
       {Object.keys(changes).length > 1 && <GenericPreview data={data} detail={detail} />}
-      {lines.length > 0 && block(t('preview_one_off_lines', { date: String(proposed.next_run_date ?? current.next_run_date ?? '') }), lines)}
-      {removed.length > 0 && block(t('preview_one_off_lines_removed'), removed)}
+      {lines.length > 0 && block(t('preview_one_off_lines', { date: String(proposed.next_run_date ?? current.next_run_date ?? '') }), lines, after)}
+      {removed.length > 0 && block(t('preview_one_off_lines_removed'), removed, before)}
     </div>
   )
 }
@@ -1563,6 +1638,12 @@ export function OperationPreview({
         return <GenericPreview data={accrualReplanAsChanges(op.preview_data)} detail={detail} />
       case 'create_accrual_schedule':
         return <GenericPreview data={newAccrualFacts(op.preview_data)} detail={detail} />
+      case 'create_salary_run':
+      case 'approve_salary_run':
+      case 'book_salary_run':
+      case 'mark_salary_run_paid':
+      case 'send_payslips':
+        return <GenericPreview data={salaryRunFacts(op.preview_data, detail)} detail={detail} />
       case 'update_recurring_schedule':
         return <RecurringSchedulePreview data={op.preview_data} detail={detail} />
       case 'update_account':
@@ -1603,6 +1684,12 @@ export function OperationPreview({
       case 'create_vat_registration':
       case 'update_vat_registration':
         return <VatRegistrationPreview data={op.preview_data} />
+      case 'set_worked_days':
+      case 'delete_worked_days':
+      case 'decide_worked_hours_report': {
+        const days = stagedWorkedDays(op.preview_data)
+        return days ? <WorkedDaysPreview data={op.preview_data} days={days} detail={detail} /> : <GenericPreview data={op.preview_data} detail={detail} />
+      }
       case 'prepare_salary_payment_orders': {
         // Each payment as the run page's Betala via banken lists it: the
         // staged preview is that dialog's dry run.
