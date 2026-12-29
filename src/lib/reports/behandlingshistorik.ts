@@ -646,7 +646,7 @@ const BOOKING_TEMPLATE_FIELDS: Record<string, string> = {
 
 /**
  * An employee's pay basis: the columns audit_employee_pay_basis (migration
- * 20261220180537) writes to audit_log, in its order. A unit test holds this
+ * 20261229034000) writes to audit_log, in its order. A unit test holds this
  * list and the trigger's together.
  */
 export const EMPLOYEE_PAY_FIELDS: Record<string, string> = {
@@ -664,6 +664,8 @@ export const EMPLOYEE_PAY_FIELDS: Record<string, string> = {
   tax_column: 'Skattekolumn',
   is_sidoinkomst: 'Sidoinkomst (30 % skatteavdrag)',
   sports_compensation: 'Idrottsersättning',
+  foreign_social_insurance_from: 'A1-intyg gäller från',
+  foreign_social_insurance_to: 'A1-intyg gäller till',
   jamkning_percentage: 'Jämkning (%)',
   jamkning_valid_from: 'Jämkning gäller från',
   jamkning_valid_to: 'Jämkning gäller till',
@@ -683,7 +685,7 @@ export const EMPLOYEE_PAY_FIELDS: Record<string, string> = {
   regional_support: 'Arbetar i stödområdet (regionalt stöd)',
   rd_deduction: 'Arbetar med forskning eller utveckling (FoU-avdrag)',
   fora_fok_id: 'Fora-kod',
-  fora_fok_start_date: 'Fora-kod gäller från',
+  fora_fok_start_date: 'Forakoden gäller från',
   default_dimensions: 'Dimensioner (standard)',
   is_active: 'Aktiv',
 }
@@ -2048,7 +2050,7 @@ function mailConnectionAuditEvent(row: AuditLogEntry): RawBehandlingshistorikEve
  * status, health, run record) are not audited at all.
  */
 const COLLECTION_CONNECTION_FIELDS: Record<string, string> = {
-  minimum_amount: 'Lägsta belopp att skicka till inkasso',
+  minimum_amount: 'Lägsta belopp för inkasso',
   default_start_step: 'Första steget',
   reminder_fee_terms_since: 'Påminnelseavgift avtalad sedan',
   late_interest_percent: 'Avtalad dröjsmålsränta (procent)',
@@ -4173,7 +4175,7 @@ const ARKIV_ACTOR: RawActor = { type: 'system', user_id: null, actor_label: 'Ark
 
 const FACT_SOURCE_LABELS: Record<string, string> = {
   extraction: 'läst ur dokument',
-  ledger: 'härlett ur bokföringen',
+  ledger: 'hämtat från bokföringen',
   registry: 'från register',
   person: 'angivet av person',
   agent: 'föreslaget av agent, godkänt av person',

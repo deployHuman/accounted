@@ -45,7 +45,7 @@ import {
   splitBalanceLines,
   type ObjectBalancePlan,
 } from './sie-object-balances'
-import { carriesObjectBalances, fetchAccumulatingDimensions } from '@/lib/bookkeeping/dimension-carry'
+import { carriesObjectBalances } from '@/lib/bookkeeping/dimension-carry'
 import { todayIsoStockholm } from '@/lib/dates/iso'
 import { whereSieImportInPlace } from '@/lib/bookkeeping/sie-import-in-place'
 
@@ -138,7 +138,7 @@ export function generateImportPreview(
             severity: 'info',
             line: 0,
             message:
-              'Ingående balanser härleds från föregående års utgående balans (#UB -1): filen saknar #IB-poster för aktuellt räkenskapsår.',
+              'Ingående balanser hämtas från föregående års utgående balans (#UB -1): filen saknar #IB-poster för aktuellt räkenskapsår.',
           },
         ]
       : parsed.issues,
@@ -469,7 +469,7 @@ async function checkFiscalYearShape(
         verdict: 'invalid',
         message:
           `${fileYear} omfattar ${issue.months} månader: ett räkenskapsår får vara högst 18 månader (BFL 3 kap.). ` +
-          `Kontrollera #RAR-raden i filen och exportera om från källsystemet med ett räkenskapsår per fil.`,
+          `Kontrollera #RAR-raden i filen och exportera om från det gamla programmet med ett räkenskapsår per fil.`,
       }
   }
 }
@@ -840,22 +840,36 @@ export function buildSIEOpeningBalanceEntry(
 }
 
 /**
- * The company's accumulating dimensions for the IB split, read after the
- * import registered the file's dimensions. A failed read falls back to the
- * SIE convention (projekt) rather than dropping every project tag.
+ * The company's accumulating dimensions for the IB split, as they are once the
+ * import has registered the file's dimensions. A dry run asks before that, when
+ * the company may lack projekt (6): the registration adds it accumulating
+ * (ensure_company_dimensions), and every other new one resetting. Throws when
+ * they cannot be read: the job tries the step again and a dry run fails, where
+ * a guess would book or show other project tags.
  */
 export async function resolveAccumulatingDimensions(
   supabase: SupabaseClient,
   companyId: string
 ): Promise<ReadonlySet<string>> {
-  try {
-    return await fetchAccumulatingDimensions(supabase, companyId)
-  } catch (err) {
-    log.warn('accumulating dimensions could not be read; the IB split uses the SIE convention', {
-      companyId,
-      error: err instanceof Error ? err.message : String(err),
-    })
-    return SIE_DEFAULT_ACCUMULATING_DIMENSIONS
+  const registered = await fetchAllRows<{ sie_dim_no: number; resets_annually: boolean }>(({ from, to }) =>
+    supabase.from('dimensions').select('sie_dim_no, resets_annually')
+      .eq('company_id', companyId).order('sie_dim_no').range(from, to))
+  const resets = new Map([...SIE_DEFAULT_ACCUMULATING_DIMENSIONS].map((dimNo) => [dimNo, false]))
+  for (const dimension of registered) resets.set(String(dimension.sie_dim_no), dimension.resets_annually)
+  return new Set([...resets.keys()].filter((dimNo) => !resets.get(dimNo)))
+}
+
+/**
+ * The series and number a voucher had in the source, as its entry keeps them.
+ * A repeated number (moveRepeatedVoucherNumbersLast) is no source key: the
+ * earlier voucher holds it in journal_import_source_owned_idx.
+ */
+export function sourceVoucherKey(
+  voucher: Pick<SIEVoucher, 'series' | 'number' | 'numberOmitted' | 'numberRepeated'>,
+): Pick<SIEPreparedEntry, 'sourceSeries' | 'sourceNumber'> {
+  return {
+    sourceSeries: voucher.series && voucher.series.trim() ? voucher.series.trim() : null,
+    sourceNumber: !voucher.numberOmitted && !voucher.numberRepeated && Number.isFinite(voucher.number) ? voucher.number : null,
   }
 }
 
@@ -1173,11 +1187,7 @@ export function prepareSIEVouchers(
       })
     }
 
-    const rawSourceSeries = voucher.series && voucher.series.trim() ? voucher.series.trim() : null
-    // A repeated number (moveRepeatedVoucherNumbersLast) is no source key:
-    // the earlier voucher holds it in journal_import_source_owned_idx.
-    const rawSourceNumber = !voucher.numberOmitted && !voucher.numberRepeated && Number.isFinite(voucher.number)
-      ? voucher.number : null
+    const { sourceSeries, sourceNumber } = sourceVoucherKey(voucher)
 
     const voucherDateStr = formatDate(voucher.date)
     const isLikelyOpeningBalance =
@@ -1215,10 +1225,10 @@ export function prepareSIEVouchers(
       date: voucherDateStr,
       // A repeat carries no source number, so its text names the source voucher.
       description: voucher.numberRepeated
-        ? `${voucher.description || 'Import'} (${rawSourceSeries ?? ''}${voucher.number} i filen, numret upprepas)`
+        ? `${voucher.description || 'Import'} (${sourceSeries ?? ''}${voucher.number} i filen, numret upprepas)`
         : voucher.description || `Import: ${voucherId}`,
-      sourceSeries: rawSourceSeries,
-      sourceNumber: rawSourceNumber,
+      sourceSeries,
+      sourceNumber,
       sourceType: isLikelyOpeningBalance ? 'opening_balance' : 'import',
       lines,
       ...(corrections ? { corrections } : {}),
@@ -1671,7 +1681,7 @@ export async function saveMappings(
   const resolvedUserId = userId ?? (await supabase.auth.getUser()).data.user?.id
   if (!resolvedUserId) {
     throw new Error(
-      'Kunde inte spara kontomappningar: user_id saknas. ' +
+      'Kunde inte spara kontokopplingar: user_id saknas. ' +
       'sie_account_mappings.user_id är NOT NULL utan default, och anropet ' +
       'kördes utan session (API-nyckel/MCP använder en cookie-lös ' +
       'service-klient). Skicka userId till saveMappings().'
@@ -1701,7 +1711,7 @@ export async function saveMappings(
 
     if (error) {
       throw new Error(
-        `Kunde inte spara kontomappningar: ${saved} av ` +
+        `Kunde inte spara kontokopplingar: ${saved} av ` +
         `${mappingsToSave.length} sparades innan felet ` +
         `(${error.code ?? 'okänd kod'}: ${error.message}).`
       )

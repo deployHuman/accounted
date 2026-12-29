@@ -29,6 +29,7 @@ import { computeLineNet, computeLineVat } from '@/lib/bookkeeping/invoice-line-a
 import { roundOre } from '@/lib/money'
 import { sekOfForeign } from '@/lib/bookkeeping/currency-utils'
 import { fetchExchangeRate } from '@/lib/currency/riksbanken'
+import { invoiceRateDay } from '@/lib/invoices/invoice-rate-day'
 import {
   isAccruedIncomeAccount,
   pastPeriodDeferralSuggestion,
@@ -945,7 +946,7 @@ export async function buildInvoiceWriteData(params: {
     smallBusinessExemption: smallBusinessExemptionApplies(smallBusinessExemption, customer, items, { documentType }),
   })
 
-  // "Härleds automatiskt" by article type (crm#1661), following the
+  // "Väljs automatiskt" by article type (crm#1661), following the
   // company's own practice: a line takes its tjänst/vara account (3041-3053)
   // only when the account is active, the momsdeklaration counts it at the
   // line's rate, and the company credited it in this or the previous
@@ -1019,11 +1020,12 @@ export async function buildInvoiceWriteData(params: {
     // Rate date = the taxable event, not "today". ML 8 kap 21-23 §: the rate
     // to use is the one "at time of taxable event (delivery/supply date or
     // advance payment date, not invoice date unless same)". delivery_date is
-    // exactly that date when it is set (ML 17 kap 24 § p.7 requires it on the
+    // exactly that date when it is set (ML 17 kap 24 § p.8 requires it on the
     // invoice whenever it differs from the invoice date); otherwise the two
     // coincide and invoice_date is the taxable event. Stamping today's rate on
     // a back-dated invoice booked the receivable (1510) and the output VAT
-    // (2611) at the wrong SEK value.
+    // (2611) at the wrong SEK value. A day up to a week ahead takes the latest
+    // known rate (invoiceRateDay).
     //
     // `supabase` is passed so the shared exchange_rates cache is consulted on
     // BOTH legs: the read-through before calling Riksbanken, and the
@@ -1031,8 +1033,7 @@ export async function buildInvoiceWriteData(params: {
     // single transient rate limit left the invoice with a permanently NULL
     // exchange_rate, which resolveSekAmount() then books 1:1 as if the foreign
     // amount were kronor. The transaction ingest path has always passed it.
-    const rateDate = input.delivery_date || input.invoice_date
-    const rateData = await fetchExchangeRate(input.currency, new Date(rateDate), supabase)
+    const rateData = await fetchExchangeRate(input.currency, new Date(invoiceRateDay(input)), supabase)
     if (rateData) {
       exchangeRate = rateData.rate
       exchangeRateDate = rateData.date

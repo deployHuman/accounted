@@ -119,6 +119,7 @@ import { POST as approveSI } from '../[id]/approve/route'
 import { POST as markPaidSI } from '../[id]/mark-paid/route'
 import { POST as creditSI } from '../[id]/credit/route'
 import { createTableMockSupabase, type TableMockResolver } from '@/tests/helpers'
+import { createIdempotencyKeysFake } from '@/tests/idempotency-fake'
 import { listEndpoints, responseJsonSchema } from '@/lib/api/v1/registry'
 import { peppolGoodsInvoiceJson } from '@/lib/documents/reading/__tests__/fixtures'
 
@@ -789,6 +790,43 @@ describe('POST /api/v1/companies/:companyId/supplier-invoices', () => {
     expect(body.error.details.step).toBe('registration_journal_entry')
   })
 
+  it('keeps the Idempotency-Key of a registration whose invoice stays, so a retry registers no second one', async () => {
+    mockedReg.mockRejectedValue(new Error('engine boom'))
+    const keys = createIdempotencyKeysFake()
+    const mock = supabaseFor({
+      company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
+      suppliers: { data: SAMPLE_SUPPLIER, error: null },
+      company_settings: { data: { accounting_method: 'accrual' }, error: null },
+      fiscal_periods: { data: { id: 'fp-1', is_closed: false, locked_at: null }, error: null },
+      supplier_invoices: (chain) => (chain.some((c) => c.method === 'delete') ? { error: { message: 'connection reset' } } : { data: SAMPLE_SI }),
+      'rpc:claim_idempotency_key': (chain) => keys.rpc('claim_idempotency_key', chain[0]!.args[0] as Record<string, unknown>),
+    })
+    const tableOf = mock.supabase.from.getMockImplementation()!
+    mock.supabase.from.mockImplementation(((table: string) =>
+      table === 'idempotency_keys' ? keys.table() : tableOf(table)) as never)
+    mockServiceClient.mockReturnValue(mock.supabase)
+
+    const register = async () => {
+      const res = await createSI(
+        makeRequest(`https://x.test/api/v1/companies/${COMPANY_ID}/supplier-invoices`, {
+          method: 'POST',
+          body: JSON.stringify(validBody),
+        }),
+        companyParams(COMPANY_ID),
+      )
+      return { status: res.status, replayed: res.headers.get('Idempotent-Replayed'), error: (await res.json()).error }
+    }
+    const first = await register()
+    expect(first).toMatchObject({
+      status: 409,
+      replayed: null,
+      error: { code: 'SI_CREATE_KEPT_UNBOOKED', details: { supplier_invoice_id: SI_ID } },
+    })
+    // A stored refusal replays as 400 (v1IdempotentReplay), with the body it had.
+    expect(await register()).toEqual({ status: 400, replayed: 'true', error: first.error })
+    expect(mock.payloads('supplier_invoices', 'insert')).toHaveLength(1)
+  })
+
   it('rolls back SI row and returns SI_CREATE_NO_FISCAL_PERIOD when no period covers invoice_date', async () => {
     // Engine returns null (not a throw) when no fiscal period covers the date.
     mockedReg.mockResolvedValueOnce(null)
@@ -861,7 +899,7 @@ describe('POST /api/v1/companies/:companyId/supplier-invoices', () => {
     }
     const FILED = {
       code: 'VAT_PERIOD_ALREADY_FILED',
-      message_sv: 'Bokningen ändrar underlaget för en momsdeklaration som redan är inlämnad: 2026-Q2 (inlämnad 2026-08-12). Görs bokningen kan deklarationen behöva rättas.',
+      message_sv: 'Bokföringen ändrar underlaget för en momsdeklaration som redan är inlämnad: 2026-Q2 (inlämnad 2026-08-12). Bokför du ändå kan deklarationen behöva rättas.',
       message_en: 'The booking changes the figures behind a VAT return already filed: 2026-Q2 (filed 2026-08-12). If it is made, the return may need correcting.',
       details: {
         entry_date: '2026-05-10',

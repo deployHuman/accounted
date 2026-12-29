@@ -330,8 +330,8 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
 
   // Refetch when the tab regains focus. AGI can be generated out-of-band (via
   // the MCP server, the public API, or another browser tab) and this page
-  // would otherwise keep showing a stale "AGI-fil har inte genererats ännu"
-  // (and a stale "AGI-XML saknas" error in the panel below) until a full
+  // would otherwise keep showing a stale "Ingen AGI-fil har skapats ännu"
+  // (and a stale "AGI-filen saknas" error in the panel below) until a full
   // reload. Reconciling agi_generated_at on visibilitychange picks up that
   // generation without the user hard-refreshing. The run's bank payments too:
   // the page sends the user to Betalningar to cancel or sign them.
@@ -399,10 +399,17 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
         // Optimistic: the status-transition endpoints return the updated run row.
         // Merge it in immediately so the screen flips without waiting for the
         // heavy detail refetch, then reconcile in the background. This is what
-        // makes "Till granskning" / "Godkänn" feel instant.
+        // makes "Till granskning" / "Godkänn" feel instant. A recalled approval
+        // cleared every employee's calculation: mirrored too, so the page
+        // offers Beräkna om at once, not Godkänn.
         const payload = await res.json().catch(() => null)
         if (payload?.data) {
-          setRun(prev => (prev ? { ...prev, ...payload.data } : prev))
+          const cleared = action === 'unapprove' ? { calculation_breakdown: null } : {}
+          setRun(prev =>
+            prev
+              ? { ...prev, ...payload.data, employees: prev.employees?.map(sre => ({ ...sre, ...cleared })) }
+              : prev,
+          )
         }
         toast({ title: t('toast_status_updated') })
         loadRun() // background reconcile - not awaited
