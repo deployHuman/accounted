@@ -559,6 +559,14 @@ export type InvoiceQrMode = (typeof INVOICE_QR_MODES)[number]
 export const INVOICE_LAYOUTS = ['standard', 'letter', 'centered'] as const
 export type InvoiceLayout = (typeof INVOICE_LAYOUTS)[number]
 
+/**
+ * The size of the company logo on the invoice PDF
+ * (company_settings.invoice_logo_size): which slot the logo is scaled to fit
+ * (lib/invoices/pdf/geometry.ts: LOGO_SLOTS). Must match the CHECK constraint.
+ */
+export const INVOICE_LOGO_SIZES = ['small', 'standard', 'large'] as const
+export type InvoiceLogoSize = (typeof INVOICE_LOGO_SIZES)[number]
+
 export interface InvoicePaymentAccount {
   bank_name: string | null
   clearing_number: string | null
@@ -904,6 +912,9 @@ export interface CompanySettings {
   // The PDF layout (INVOICE_LAYOUTS). Optional in TS: a row read before the
   // column's migration has it absent, and renders as standard.
   invoice_layout?: InvoiceLayout
+  // The logo's size on the PDF (INVOICE_LOGO_SIZES). Optional in TS for the
+  // same reason; absent renders as standard.
+  invoice_logo_size?: InvoiceLogoSize
 
   // Editable invoice email texts. null = all defaults.
   invoice_email_texts: InvoiceEmailTexts | null
@@ -1171,8 +1182,9 @@ export interface CashAccount extends CashAccountPayeeFields {
   // here so rows built in code before the column existed still type, and read
   // as 'bank' when absent (isCardCashAccount).
   kind?: CashAccountKind
-  // Card rows only: who issued the card and the last four digits of the
-  // cards billed on the statement.
+  // card_issuer: card rows only, who issued the card. card_last4: the last
+  // four digits of the cards that pay from the account, on a card or a bank
+  // row (20261229160500).
   card_issuer?: CardIssuer | null
   card_last4?: string[] | null
   created_at: string
@@ -2086,12 +2098,15 @@ export interface Invoice {
   /** Per-invoice öresavrundning override: the printed Att betala and the issue verifikat's 1510 and 3740. null = inherit company_settings.ore_rounding. */
   ore_rounding: boolean | null
   /**
-   * The öresavrundning a partial credit note takes back from its original
+   * The öresavrundning a credit note takes back from its original
    * (creditedOreRounding, migration 20261229060000), signed as its total:
-   * -0,25 on the one that credits the last of 999,75 invoiced as 1 000. Null
-   * when it takes none back, and on every other document; at most one credit
-   * note per invoice has it. getDisplayTotal prints it. Optional in TS for
-   * pre-migration fixtures.
+   * -0,25 on the partial one that credits the last of 999,75 invoiced as
+   * 1 000. The credit note of the whole of a paid invoice states what the
+   * payment left on 3740, 0 included, when the payment settles it
+   * (readPaidInvoiceOreRounding). Null on a partial one that takes none back,
+   * on any other full credit note, and on every other document; at most one
+   * credit note per invoice has it. getDisplayTotal prints it. Optional in TS
+   * for pre-migration fixtures.
    */
   credited_ore_rounding?: number | null
 
@@ -2229,6 +2244,10 @@ export interface Invoice {
   // two columns above are then null (lib/invoices/deduction-buyers-stored.ts).
   // Null for one buyer, absent on a row read before the column existed.
   deduction_buyers?: StoredDeductionBuyer[] | null
+  // The ROT or RUT somebody stated for the invoice; `deduction_total` is then
+  // the same amount. Null when the deduction is what the lines give, absent on
+  // a row read before the column existed.
+  deduction_own_amount?: number | null
   // The part of `deduction_total` Skatteverket refused and that was moved
   // back onto the customer by a rot_rut_reclaim voucher (debit 1510 / credit
   // 1513). The document keeps its printed deduction; the customer share is
@@ -2657,6 +2676,13 @@ export interface ExchangeRate {
   currency: string
   rate: number
   date: string
+  /**
+   * An earlier day's rate standing in for the day asked for: that day's own is
+   * not published yet, or could not be read. Absent on the day's rate, also
+   * when that is the last bank day's before a weekend or a holiday
+   * (lib/currency/riksbanken.ts). A closing rate is never one of these.
+   */
+  provisional?: true
 }
 
 // ============================================================
@@ -3118,6 +3144,9 @@ export interface CategorizationTemplate {
   // A person set the rule to ask for a review on every booking (migration
   // 20261030131517): the row's one click and the Inkorg's open the review.
   always_review?: boolean
+  // How far from its earlier amounts the rule may book on its own, in percent:
+  // 0, 10 or 25 (migration 20261229194000). Absent before it ran.
+  auto_amount_limit?: number
   // How many times what the rule books has changed, from 1 (migration
   // 20261128110000, raised by a trigger only). Absent before it ran.
   version?: number
@@ -5527,7 +5556,8 @@ export interface WebshopOrder {
    * Nyehandel and api order rows (null on the other platforms' rows, on refund rows and on
    * rows synced before it was stored). A customer that the create-invoice
    * route creates from the order gets it when VIES confirms it
-   * (orderBuyerVatNumber).
+   * (orderBuyerVatNumber), and one already in the register without a number
+   * when the call asks for it (orderVatNumberForCard).
    */
   customer_vat_number: string | null
   /**

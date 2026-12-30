@@ -28,7 +28,9 @@ import type { ShareCapitalReconciliation } from '@/lib/bolaget/reconcile'
 import { todayIsoStockholm } from '@/lib/dates/iso'
 import { signatureDate } from './signature-pages'
 import { agmDateIssues, parseIsoDate } from './agm-date-checks'
+import { k2PrinciplesMissing } from './note-overrides'
 import { isAuditorRole } from './workflow-schemas'
+import { COMPARISON_YEAR_MISSING_CODE } from './workflow-steps'
 import { holdsMissingMedelantal, MEDELANTAL_UNKNOWN_REASON } from '@/lib/salary/medelantal'
 
 function push(
@@ -406,6 +408,8 @@ export interface ValidateAnnualReportInput {
   todayIso?: string
   /** The aktiebok against the settings the aktiekapital note prints; absent when the form keeps no aktiebok. */
   shareRegister?: ShareCapitalReconciliation | null
+  /** The year before is not in Accounted though there was one (OverviewYearsState.previous_year_missing). */
+  previousYearMissing?: boolean
 }
 
 export function validateAnnualReportCompleteness(
@@ -537,6 +541,20 @@ export function validateAnnualReportCompleteness(
       'Jämförelsetal saknas trots att ett föregående räkenskapsår finns.',
     )
   }
+  // A company that moved here in the middle of its life: the statements print
+  // one year alone, as a first year's do, so the check says what is missing.
+  // A warning like the other gaps in the comparison column (build-data.ts):
+  // that there was a year before is read from the opening balances.
+  if (input.previousYearMissing) {
+    push(
+      issues,
+      COMPARISON_YEAR_MISSING_CODE,
+      'warning',
+      'statements',
+      `Räkenskapsåret före ${report.fiscal_period.name} finns inte i Accounted, så resultaträkningen och balansräkningen visas utan jämförelsetal. ÅRL 3 kap. 5 § kräver föregående års belopp för varje post.`,
+      'Importera det året från en SIE-fil, så hämtas jämförelsetalen därifrån.',
+    )
+  }
   if (report.noter.length === 0) {
     push(issues, 'AR-NOTES-EMPTY', 'error', 'notes', 'Årsredovisningen saknar noter.')
   }
@@ -583,6 +601,18 @@ export function validateAnnualReportCompleteness(
       'notes',
       `Medelantalet anställda går inte att räkna fram: ${MEDELANTAL_UNKNOWN_REASON}.`,
       'Ange antalet under Medelantal anställda, omräknat till heltid.',
+    )
+  }
+
+  // K2 punkt 18.3 a: an own text of note 1 still names the law and the allmänna råd.
+  if (k2PrinciplesMissing(report.noter)) {
+    push(
+      issues,
+      'AR-NOTE-PRINCIPLES-FRAMEWORK',
+      'error',
+      'notes',
+      'Er egen text i noten Redovisnings- och värderingsprinciper säger inte att årsredovisningen följer årsredovisningslagen och BFNAR 2016:10 (K2 punkt 18.3).',
+      'Skriv in årsredovisningslagen och BFNAR 2016:10 i noten, eller återställ den automatiska texten.',
     )
   }
 
