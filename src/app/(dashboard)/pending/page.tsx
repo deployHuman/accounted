@@ -5,7 +5,7 @@ import { useCompanyOptional } from '@/contexts/CompanyContext'
 import dynamic from 'next/dynamic'
 import Link from 'next/link'
 import { useParams, usePathname, useRouter } from 'next/navigation'
-import { useTranslations } from 'next-intl'
+import { useLocale, useTranslations } from 'next-intl'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { useViewerLock } from '@/components/ui/viewer-lock'
@@ -122,10 +122,10 @@ import {
 import { describeRetrievedSkills } from '@/lib/agent-skills/retrieved-skills'
 import { useAttribution } from '@/lib/attribution/use-attribution'
 import { originLabel } from '@/components/pending-operations/origin-label'
-import { afterCommitAnswer, bulkSendPartialToast, SigningPromptDialog, type SigningPrompt } from '@/components/pending-operations/approval-outcome'
+import { afterCommitAnswer, approvedToast, SigningPromptDialog, type SigningPrompt } from '@/components/pending-operations/approval-outcome'
 import { proposalReviewHref } from '@/lib/worklist/decision-inbox-address'
 import { cannotBeUndone } from '@/lib/pending-operations/risk-tiers'
-import { closedByRefusalReason, readApprovalRefusal, type ApprovalRefusal } from '@/lib/pending-operations/approval-refusal'
+import { closedByRefusalReason, halfDoneOutcome, readApprovalRefusal, type ApprovalRefusal } from '@/lib/pending-operations/approval-refusal'
 import { fixableRefusalFor } from '@/lib/pending-operations/fixable-refusals'
 import VoucherWarningsDialog from '@/components/bookkeeping/VoucherWarningsDialog'
 import type { VoucherWarning } from '@/lib/bookkeeping/voucher-plausibility'
@@ -201,19 +201,6 @@ const SHOW_PROPOSAL_EVENT = 'pending:show-proposal'
 // per request (PendingOperationsQuerySchema).
 const LIST_PAGE_SIZE = 50
 const PENDING_API_MAX_LIMIT = 100
-
-/**
- * failed_partial rows (issue #842): the executor posted an irreversible
- * voucher/credit note and then failed a later step. The dispatcher persisted
- * the ids of what WAS posted in result_data.posted_ids; render them so the
- * reviewer can locate the orphaned entity.
- */
-function failedPartialPostedIds(op: PendingOperation): string | null {
-  const rd = op.result_data as { posted_ids?: Record<string, string> } | null
-  const entries = Object.entries(rd?.posted_ids ?? {})
-  if (entries.length === 0) return null
-  return entries.map(([key, value]) => `${key}: ${value}`).join(', ')
-}
 
 /**
  * What a failed_partial row says. A batch of reconciliation links that the
@@ -337,6 +324,7 @@ function stagedDay(op: PendingOperation): string {
 
 export default function PendingOperationsPage() {
   const t = useTranslations('pending')
+  const locale = useLocale() === 'en' ? 'en' : 'sv'
   const tHem = useTranslations('hem')
   const tRules = useTranslations('rules')
   // A proposal's title in the viewer's language (lib/pending-operations/staged-title.ts).
@@ -843,6 +831,10 @@ export default function PendingOperationsPage() {
         dropFromList(op.id)
         return
       }
+      // A refusal that closed the proposal: said on its way out of the list.
+      // Before the questions below, which only a waiting proposal can be asked.
+      const refusal = res.ok ? null : readApprovalRefusal(json, res.status)
+      if (refusal?.closed) return closeRefusedRow(op, refusal)
       // The ledger already seems to hold this affärshändelse. The proposal is
       // still pending; the person decides in the duplicate dialog.
       const candidate = json?.error?.details?.candidate as BookedDuplicateCandidate | undefined
@@ -850,9 +842,6 @@ export default function PendingOperationsPage() {
         setDuplicatePrompts((prev) => [...prev.filter((prompt) => prompt.op.id !== op.id), { op, candidate, acknowledgedWarnings }])
         return
       }
-      // A refusal that closed the proposal: said on its way out of the list.
-      const refusal = res.ok ? null : readApprovalRefusal(json, res.status)
-      if (refusal?.closed) return closeRefusedRow(op, refusal)
       // Still pending, and the person can fix it: the warnings to confirm,
       // or what to fix on the row.
       if (refusal && askToFixRefusal(op, refusal, expectedDuplicateJournalEntryId)) return
@@ -860,9 +849,10 @@ export default function PendingOperationsPage() {
       // `{ error: { code, message } }` envelope (the latter would otherwise
       // toast "[object Object]") and never surfaces raw English.
       if (!res.ok) throw new Error(getErrorMessage(json, { statusCode: res.status }))
-      // A batch send that left drafts unsent says which, or nobody would know.
-      const partial = bulkSendPartialToast(op, json.data, t)
-      if (partial) toast(partial)
+      // A batch send that left drafts unsent says which, and a step that could
+      // not be finished is said, or nobody would know.
+      const leftToSay = approvedToast(op, json.data, t, locale)
+      if (leftToSay) toast(leftToSay)
       // The row leaving the list is the confirmation: no "Godkänd" toast. One
       // opened top-right, over the next row's Godkänn and Avvisa, and a
       // pointer resting there paused its timer, so approving rows in a row
@@ -1681,11 +1671,8 @@ export default function PendingOperationsPage() {
                           : ''}
                       </div>
                       {op.status === 'failed_partial' && (
-                        <p className="mt-1 text-xs text-muted-foreground">
-                          {failedPartialText(op, t)}
-                          {failedPartialPostedIds(op) && (
-                            <span className="font-mono"> ({failedPartialPostedIds(op)})</span>
-                          )}
+                        <p className="mt-1 break-words text-xs text-muted-foreground" data-ph-mask="">
+                          {[halfDoneOutcome(op).reason, failedPartialText(op, t)].filter(Boolean).join(' ')}
                         </p>
                       )}
                       {op.status === 'unknown' && (
@@ -1992,12 +1979,16 @@ export default function PendingOperationsPage() {
                           <p className="text-muted-foreground">{t('auto_expired_detail')}</p>
                         )}
                         {detailOp.status === 'failed_partial' && (
-                          <p className="text-muted-foreground">
-                            {failedPartialText(detailOp, t)}
-                            {failedPartialPostedIds(detailOp) && (
-                              <span className="font-mono"> ({failedPartialPostedIds(detailOp)})</span>
-                            )}
-                          </p>
+                          <>
+                            <p className="break-words text-muted-foreground" data-ph-mask="">
+                              {[halfDoneOutcome(detailOp).reason, failedPartialText(detailOp, t)].filter(Boolean).join(' ')}
+                            </p>
+                            {halfDoneOutcome(detailOp).postedEntryIds.map((entryId) => (
+                              <Link key={entryId} href={`/bookkeeping/${entryId}`} className={cn(QUIET_LINK_CLASS, 'block')}>
+                                {t('preview_link_open_voucher')}
+                              </Link>
+                            ))}
+                          </>
                         )}
                         {detailOp.status === 'unknown' && (
                           <p className="text-muted-foreground">{unknownText(detailOp, t)}</p>
