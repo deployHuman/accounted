@@ -107,6 +107,14 @@ describe('the approval card of a skattekonto booking (crm#1104)', () => {
   })
 })
 
+describe('the approval card of a booking that opens a räkenskapsår', () => {
+  it('names the year, whatever the operation', () => {
+    const html = render('book_mileage_period', { trip_count: 2, total_amount: 571.25, opens_fiscal_year: { start: '2027-01-01', end: '2027-12-31' } })
+    expect(texts(html)).toEqual(expect.arrayContaining(['Nytt räkenskapsår', '2027-01-01 till 2027-12-31, läggs upp när du godkänner']))
+    expect(texts(render('book_mileage_period', { trip_count: 2, total_amount: 571.25 }))).not.toContain('Nytt räkenskapsår')
+  })
+})
+
 describe('the approval card of an absence', () => {
   it('says how many days it registers and which weekend dates it leaves out', () => {
     const html = render('register_absence', {
@@ -344,6 +352,17 @@ describe('the approval card of worked hours', () => {
       expect(render('set_run_salary', { ...about, total_amount: 5000 })).not.toContain(NONE)
     }
   })
+
+  it('says so as well when it only names an employee and their terms, and gives hourly pay no monthly salary', () => {
+    const hours = render('set_run_salary', { employee_name: 'Anna Ek', salary_type: 'hourly', hourly_rate: 200, previous_hours_worked: 10, new_hours_worked: 12 })
+    const added = render('add_salary_run_employee', { salary_type: 'hourly', employment_degree: 100, monthly_salary: 0, hours_worked: 12, tax_table_number: 33, tax_column: 1 })
+    const left = render('delete_employee', { first_name: 'Anna', last_name: 'Ek', currently_active: true, would_deactivate: true })
+    for (const html of [hours, added, left]) expect(html).toContain(NONE)
+    expect(texts(added)).toContain('Skattetabell')
+    expect(texts(added)).not.toContain('Månadslön')
+    const monthly = render('add_salary_run_employee', { salary_type: 'monthly', monthly_salary: 35000 })
+    expect(texts(monthly)).toContain(formatCurrency(35000))
+  })
 })
 
 describe('the generic approval card', () => {
@@ -395,6 +414,38 @@ describe('the generic approval card', () => {
     expect(html).not.toContain('Datum')
     // No series staged: none stated, never a guessed A.
     expect(html).not.toContain('Serie')
+  })
+
+  it('shows the set-off of a supplier credit: which invoices by how much, what is left of the credit, and the rows on 2440', () => {
+    const line = (debit_amount: number, credit_amount: number, line_description: string) => ({ account_number: '2440', debit_amount, credit_amount, line_description })
+    const html = render('set_off_supplier_credit', {
+      supplier_invoice_id: '44444444-4444-4444-8444-444444444444',
+      supplier_invoice_number: 'K-778',
+      arrival_number: 8,
+      supplier_name: 'Dryck och Back AB',
+      currency: 'SEK',
+      setoff_date: '2026-05-20',
+      amount: 480,
+      set_off_against: [`4711: ${formatCurrency(400, 'SEK')}`, `ankomstnr 9: ${formatCurrency(80, 'SEK')}`],
+      credit_remaining_after: 20,
+      invoices: [{ supplier_invoice_id: '55555555-5555-4555-8555-555555555555', supplier_invoice_number: '4711', amount: 400, remaining_after: 850 }],
+      journal_entry: {
+        entry_date: '2026-05-20',
+        description: 'Kvittning kreditfaktura K-778, Dryck och Back AB',
+        lines: [line(400, 0, 'Leverantörsfaktura 4711'), line(80, 0, 'Leverantörsfaktura ankomstnr 9'), line(0, 480, 'Kreditfaktura K-778')],
+        total_debit: 480,
+        total_credit: 480,
+      },
+      fingerprint: 'ab12'.repeat(16),
+    })
+    expect(html).toContain('Kvittas mot')
+    expect(html).toContain(`4711: ${formatCurrency(400, 'SEK')}, ankomstnr 9: ${formatCurrency(80, 'SEK')}`)
+    expect(html).toContain('Kvar av kreditfakturan efteråt')
+    expect(html).toContain(formatCurrency(20, 'SEK'))
+    expect(html).toContain('2440')
+    expect(html).not.toContain('44444444-4444')
+    expect(html).not.toContain('55555555-5555')
+    expect(html).not.toContain('ab12')
   })
 
   it('shows a supplier invoice marked as paid: whose invoice, the payment rows, and the account the approval adds', () => {

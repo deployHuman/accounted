@@ -27,6 +27,7 @@ import { appendBooksByMonth, planSIEAppend, sieAppendMappings, type SIEAppendOpt
 import { whereSieImportInPlace } from '@/lib/bookkeeping/sie-import-in-place'
 import { diagnoseOpeningBalanceContinuity } from './sie-continuity'
 import { sieLockDateRefusal } from './sie-lock-date'
+import { sieSecondOpeningBalanceRefusal } from './sie-second-opening-balance'
 import { OPENING_DIFFERENCE_NEEDS_OPENING_BALANCE, openingDifferenceRefusal, type ApprovedOpeningDifference } from './sie-opening-difference'
 import { migrationRestartSentence } from './migration-restart'
 import { readMigrationRestart } from './migration-restart-read'
@@ -690,7 +691,7 @@ async function refuseReplacementOnOldList(supabase: SupabaseClient, companyId: s
   if (!found) throw new Error('SIE replacement: the opening balance could not be compared with the books')
   // The advice of a refusal is to import without the difference, which here takes away the one that is booked.
   const refusal = openingDifferenceRefusal(approved, found, parsed.stats.fiscalYearStart!, 'Importen som skulle ersättas står kvar.' +
-    (found.bookedByReplacedImport ? ' Den har bokfört en skillnad i ingående balans, och det verifikatet återförs om importen ersätts utan att skillnaden bokförs.' : ''))
+    (found.bookedByReplacedImport === 'difference' ? ' Den har bokfört en skillnad i ingående balans, och det verifikatet återförs om importen ersätts utan att skillnaden bokförs.' : ''))
   if (refusal) throw new SIEJobValidationError(refusal)
 }
 
@@ -706,8 +707,8 @@ export async function submitSIEJob(supabase: SupabaseClient, companyId: string, 
 ): Promise<SIEJob> {
   const checked = await checkSIEJob(supabase, companyId, content, submittedMappings, submittedOptions)
   await refuseReplacementOnOldList(supabase, companyId, checked)
-  const locked = await sieLockDateRefusal(supabase, companyId, checked)
-  if (locked) throw sieAppendRefusalError(locked)
+  const refusal = await sieSecondOpeningBalanceRefusal(supabase, companyId, checked) ?? await sieLockDateRefusal(supabase, companyId, checked)
+  if (refusal) throw sieAppendRefusalError(refusal)
   const { parsed, options, orgCheck, appendPlan } = checked
   const input = await sieJobInput(content, checked, arrival)
   const { sourceHash } = input

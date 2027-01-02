@@ -67,6 +67,7 @@ import {
 } from '@/lib/invoices/invoice-parties'
 import { isPaidAsPrinted } from '@/lib/invoices/paid-as-printed'
 import { paidAtIssueBlockReason, type PaidAtIssueBlockReason } from '@/lib/invoices/paid-at-issue'
+import { withPaymentOre } from '@/lib/invoices/paid-by-customer'
 import { priorEmailSends, type PriorEmailSendRow } from '@/lib/invoices/prior-email-sends'
 import { registrationIssueRefusal } from '@/lib/invoices/registration-issue'
 import { createLogger } from '@/lib/logger'
@@ -241,7 +242,7 @@ export async function buildMarkPaidPreview(
       ).lines
     } else {
       const carried_sek = options.saleFirstReceivableSek ?? (await carriedSekOf(supabase, companyId, 'customer', invoice))
-      const cleared = { ...(invoice as unknown as Invoice), carried_sek }
+      const cleared = { ...(await withPaymentOre(supabase, companyId, invoice as unknown as Invoice)), carried_sek }
       oreRounding = await paymentOreRoundingOf(supabase, companyId, cleared, undefined, paysStatedAmount)
       lines = buildInvoicePaymentLines(cleared, customerName, settlementAccount, undefined, undefined, oreRounding).lines
     }
@@ -481,7 +482,7 @@ export async function stagedIssueVerdict(
   const settings = company as CompanySettings
   const { data: rows, error: itemsError } = await supabase
     .from('invoice_items')
-    .select('deduction_type, vat_rate, line_type')
+    .select('deduction_type, vat_rate, line_type, vat_account')
     .eq('invoice_id', row.id)
   if (itemsError) return { refusal: null, parties: 'ok' }
 

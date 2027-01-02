@@ -190,6 +190,7 @@ export const SESSION_ROUTE_PARITY: Record<string, ParityEntry> = {
   'POST /api/company/check-org-number': uiOnly('read-only onboarding check for a company the user already has, a POST so the org number stays out of the URL'),
   'PATCH /api/byra/brand': gap('P3', 'byrå brand profile'),
   'PUT /api/clients/:companyId/client-number': gap('P3', "the byrå's own customer number for a client; read on GET /api/v1/portfolio/overview and gnubok_client_overview (client_number), not writable there yet"),
+  'PUT /api/clients/:companyId/annual-client': gap('P3', "the byrå marks a client as a year-end client (årskund), a label in the client list; not on the API yet"),
   'POST /api/byra/brand/logo': gap('P3', 'byrå brand logo'),
   'DELETE /api/byra/brand/logo': gap('P3', 'byrå brand logo'),
   // The byrå's recurring tasks per client (#4152, the machine doors #4166): the writes per client
@@ -757,7 +758,7 @@ export const SESSION_ROUTE_PARITY: Record<string, ParityEntry> = {
   'POST /api/supplier-invoices/:id/uncredit': covered([`POST ${V}/supplier-invoices/:id/uncredit`, 'gnubok_uncredit_supplier_invoice']),
   'POST /api/supplier-invoices/:id/link-to-voucher': covered(['gnubok_link_supplier_invoice_to_voucher']),
   'POST /api/supplier-invoices/:id/registration-voucher': gap('P3', 'link an unbooked supplier invoice in place to the verifikat that booked it. gnubok_register_booked_supplier_invoice registers a new invoice by the same rules, so an agent has to delete the unbooked one first (gnubok_delete_supplier_invoice), which one with payment history refuses'),
-  'POST /api/supplier-invoices/:id/setoff': covered(['gnubok_create_voucher', 'gnubok_link_supplier_invoice_to_voucher'], 'an agent books the 2440 set-off verifikat and links the credit and each invoice to it with its amount, as the route does in one step'),
+  'POST /api/supplier-invoices/:id/setoff': covered(['gnubok_set_off_supplier_credit']),
   'POST /api/supplier-invoices/:id/unlink-voucher': gap('P2', 'the undo of a voucher link is dashboard-only so far: no v1 route and no MCP tool; the rules sit in unlink_supplier_invoice_from_voucher, so a door only has to call unlinkSupplierInvoiceFromVoucher'),
   'POST /api/supplier-invoices/:id/bank-entered': covered([`POST ${V}/supplier-invoices/:id/bank-entered`]),
   'POST /api/supplier-invoices/:id/payee': covered(['gnubok_confirm_supplier_payee'], 'an agent stages the approval of new bank details, a person approves it in the web UI; rejecting is the person\'s own act there, and neither has a v1 door (a person vouches for the account)'),
@@ -1170,6 +1171,7 @@ export const SESSION_ROUTE_PARITY: Record<string, ParityEntry> = {
   'POST /api/extensions/ext/arcim-migration/migration-jobs/accept': gap('P3', 'finish a reviewed import with the records it could not complete'),
   'POST /api/extensions/ext/arcim-migration/invoice-completion/retry': gap('P3'),
   'POST /api/extensions/ext/arcim-migration/deduction-backfill': gap('P3', 'post-migration ROT/RUT step: reads buyers\' personnummer and books vouchers; no API client has asked (crm#1144)'),
+  'POST /api/extensions/ext/arcim-migration/customer-payment-links': gap('P3', 'after a move: link paid customer invoices to the imported verifikat that booked their payment; no API client has asked'),
   'PUT /api/extensions/ext/arcim-migration/fortnox-topup': gap('P3', 'switch the nightly top-up from Fortnox of the imported years on or off; no door (a client with a key appends a SIE file itself through POST /imports/sie with onExistingPeriod append)'),
   'POST /api/extensions/ext/arcim-migration/import-sie': gap('P3'),
   'POST /api/extensions/ext/arcim-migration/migrate': gap('P3'),
@@ -1526,5 +1528,8 @@ export const SESSION_ROUTE_PARITY: Record<string, ParityEntry> = {
  * file, gaps like the standard look's logo; listing them has its doors.
  * 192 -> 194: Ångra on your own attest, and sending a rejected supplier
  * invoice for attest again, the app first.
+ * 194 -> 195: a byrå marking its client as a year-end client, the app first.
+ * 195 -> 196: linking paid customer invoices a move brought in to their
+ * payment verifikat, one press after the move; the import does it by itself.
  */
-export const GAP_CEILING = 194
+export const GAP_CEILING = 196

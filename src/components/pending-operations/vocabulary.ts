@@ -10,6 +10,7 @@ import {
   registerBookedLedgerOf,
   type RegisterBookedLedger,
 } from '@/lib/invoices/register-booked-invoice-mode'
+import { isOwnCreditProposal } from '@/lib/supplier-invoices/credit-reading'
 import { PAYMENT_FIELDS } from '@/lib/cash-accounts/invoice-payment-accounts'
 
 // Short human label (i18n key in the "pending" namespace) for each staged
@@ -36,6 +37,15 @@ const REGISTER_BOOKED_LABEL_KEYS: Record<RegisterBookedLedger, string> = {
 }
 
 /**
+ * The type a staged operation is labelled as: its own, and for a supplier's
+ * credit note registered on its own (gnubok_credit_supplier_invoice, staged
+ * under the pending type of an inbox invoice) the credit's.
+ */
+export function labelledType(operationType: string, params?: Record<string, unknown> | null): string {
+  return operationType === 'create_supplier_invoice_from_inbox' && isOwnCreditProposal(params) ? 'credit_supplier_invoice' : operationType
+}
+
+/**
  * The label of a staged operation. A create_invoice staged by
  * gnubok_register_booked_invoice, or a create_supplier_invoice_from_inbox
  * staged by gnubok_register_booked_supplier_invoice, registers an invoice that
@@ -49,7 +59,7 @@ export function operationLabel(
 ): string {
   const ledger = registerBookedLedgerOf(operationType, params)
   if (ledger) return t(REGISTER_BOOKED_LABEL_KEYS[ledger])
-  const labelKey = OPERATION_LABEL_KEYS[operationType]
+  const labelKey = OPERATION_LABEL_KEYS[labelledType(operationType, params)]
   return labelKey ? t(labelKey) : humanizeOperationType(operationType)
 }
 
@@ -177,6 +187,7 @@ export const SINGLE_ACTION_WARNING_KEYS: Readonly<Record<string, string>> = {
   bulk_book_invoices: 'warning_bulk_book_invoices',
   book_supplier_invoice: 'warning_book_supplier_invoice',
   mark_supplier_invoice_paid: 'warning_mark_supplier_invoice_paid',
+  set_off_supplier_credit: 'warning_set_off_supplier_credit',
   create_expense_claim: 'warning_create_expense_claim',
   delete_expense_claim: 'warning_delete_expense_claim',
   record_expense_payout: 'warning_record_expense_payout',

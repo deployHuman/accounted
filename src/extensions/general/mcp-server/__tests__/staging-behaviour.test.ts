@@ -275,6 +275,8 @@ const ALLOWED_MUTATION_TABLES = new Set(['pending_operations', 'idempotency_keys
  */
 const READ_ONLY_RPCS = new Set([
   'account_ib_floor',
+  // The skattekonto status reads the balance sheet's figure (STABLE).
+  'account_balance_sheet_balance',
   // Whether the company's ledger summaries are built: STABLE SQL, asked by
   // every account balance read (sumAccountBalance), so the skattekonto
   // booking and sign-off previews reach it.
@@ -354,6 +356,12 @@ const READ_ONLY_RPCS = new Set([
   // The live bank payments of utlägg (migration 20261213235400): STABLE SQL,
   // the payout, delete and payslip previews read which claims a payment holds.
   'expense_claim_bank_payments',
+  // The claims their own verifikat pays (migration 20270101113916): STABLE
+  // SQL, the payout previews read which claims nothing is owed on.
+  'expense_claims_paid_by_own_verifikat',
+  // An older verifikat that has repaid the utlägg (migration 20270101121900):
+  // STABLE SQL, the payout previews ask about it.
+  'expense_payout_already_booked',
   // Whether a card expense may be linked to a verifikat booked by hand
   // (migration 20261214113517): STABLE, the gnubok_link_spend_item_to_voucher
   // preview reads it; link_spend_item_to_entry runs at approval.
@@ -405,6 +413,8 @@ function createRecordingClient(
     let stornoRead = false
     // A read for another row than the one held (a name twin) finds none.
     let otherRowRead = false
+    // A list read by ids of a table with per-id rows answers each id's row.
+    let list: Array<Record<string, unknown>> | null = null
     const chain: unknown = new Proxy(
       {},
       {
@@ -414,7 +424,7 @@ function createRecordingClient(
               resolve(
                 empty.includes(table) || stornoRead || otherRowRead
                   ? { data: single ? null : [], error: null, count: 0 }
-                  : { data: single ? row : [row], error: null, count: counts[table] ?? 1 },
+                  : { data: single ? row : (list ?? [row]), error: null, count: counts[table] ?? 1 },
               )
           }
           if (prop === 'single' || prop === 'maybeSingle') {
@@ -435,6 +445,13 @@ function createRecordingClient(
               if (column === 'reverses_id') stornoRead = true
               const byId = column === 'id' ? rowsById[table]?.[String(value)] : undefined
               if (byId) row = { ...row, id: value, ...byId }
+              return chain
+            }
+          }
+          if (prop === 'in') {
+            return (column: string, values: unknown[]) => {
+              const byId = rowsById[table]
+              if (column === 'id' && byId) list = values.map((value) => ({ ...row, id: value, ...byId[String(value)] }))
               return chain
             }
           }
@@ -510,7 +527,7 @@ interface Fixture {
   counts?: Record<string, number>
   /** Tables whose queries find nothing (an empty list, a null row, count 0). */
   empty?: string[]
-  /** Per table: fields for the row a read `.eq('id', <id>)` answers with, for a tool that reads two different rows of one table. */
+  /** Per table: fields for the row a read `.eq('id', <id>)` or `.in('id', [<id>])` answers with, for a tool that reads two different rows of one table. */
   rowsById?: Record<string, Record<string, Record<string, unknown>>>
 }
 
@@ -818,7 +835,7 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
   gnubok_invoice_byra_time: {
     args: { through: '2026-11-30', clients: [{ client_name: 'Alfa AB' }] },
     rows: {
-      team_members: { team_id: SOME_UUID, role: 'owner', teams: { id: SOME_UUID, name: 'Byrån', kind: 'byra' } },
+      team_members: { team_id: SOME_UUID, role: 'owner', all_companies: true, teams: { id: SOME_UUID, name: 'Byrån', kind: 'byra' } },
       company_members: { role: 'owner' },
       byra_invoicing: { company_id: COMPANY_ID, default_hourly_rate: 900 },
       byra_time_entries: { user_id: USER_ID, company_id: null, client_name: 'Alfa AB', activity: 'Lön', worked_on: '2026-11-03', hours: 1, billable_hours: 1, note: null },
@@ -1198,6 +1215,18 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
     },
     empty: ['journal_entries', 'supplier_invoice_payments', 'transactions', 'payment_orders'],
   },
+  // A booked credit below zero and a booked invoice of the same supplier, both
+  // open: no payment is on its way, no verifikat stands unlinked, 2440 has no dimension rule.
+  gnubok_set_off_supplier_credit: {
+    args: { supplier_invoice_id: OTHER_INVOICE_UUID, allocations: [{ supplier_invoice_id: SOME_UUID, amount: 125 }], setoff_date: '2026-01-20' },
+    rows: {
+      ...DEFERRED_BOOKING_ROWS,
+      supplier_invoices: { ...DEFERRED_BOOKING_ROWS.supplier_invoices, supplier_id: SOME_UUID, registration_journal_entry_id: SOME_UUID, remaining_amount: 125 },
+      suppliers: { name: 'Leverantören AB' },
+    },
+    rowsById: { supplier_invoices: { [OTHER_INVOICE_UUID]: { total: -125, remaining_amount: -125 } } },
+    empty: ['journal_entries', 'supplier_invoice_payments', 'transactions', 'payment_orders', 'supplier_payment_batch_items', 'account_dimension_rules'],
+  },
   // Revoke a service account: the caller owns the company and sponsors a live
   // account with one live key; the preview reads them and writes nothing.
   gnubok_revoke_service_account: {
@@ -1420,7 +1449,7 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
       expense_claims: { status: 'registered', employee_id: null, claimant_name: 'Anna Svensson', liability_account: '2893', amount_sek: 500 },
       chart_of_accounts: { is_active: true },
     },
-    empty: ['salary_line_items'],
+    empty: ['salary_line_items', 'rpc:expense_claims_paid_by_own_verifikat', 'rpc:expense_payout_already_booked'],
   },
   // Att bokföra's ready supplier match: one open outgoing row that pays its
   // suggested supplier invoice to the öre, no other row pointing at it, no
@@ -1445,7 +1474,7 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
       expense_claims: { status: 'registered', employee_id: null, claimant_name: 'Anna Svensson', liability_account: '2893', amount_sek: 500 },
       chart_of_accounts: { is_active: true },
     },
-    empty: ['salary_line_items'],
+    empty: ['salary_line_items', 'rpc:expense_claims_paid_by_own_verifikat', 'rpc:expense_payout_already_booked'],
   },
   gnubok_link_expense_payout: {
     rows: {

@@ -794,7 +794,7 @@ Returns every benefit row on the employee, active and inactive, newest validity 
 
 **Pitfalls:**
 - The monthly förmånsvärde is added to the tax and arbetsgivaravgift basis when a run is calculated (POST /salary-runs/{id}/calculate); it is never paid out.
-- A run picks a row up when is_active is true and valid_from <= payment_date <= valid_to (valid_to null = open-ended). Rows outside that window are listed here but derive nothing.
+- A run picks a row up when is_active is true and valid_from <= payment_date <= valid_to (valid_to null = open-ended). A car also counts on a later payment_date in the month of valid_to, unless another car of the employee goes on longer. Other rows outside that window are listed here but derive nothing.
 - annual_market_value is populated for bike benefits only (read from the stored calculation inputs); other types carry null.
 
 | Parameter | In | Type | Required | Notes |
@@ -862,7 +862,8 @@ Creates a standing monthly förmånsvärde row. benefit_type is one of bike, car
 - car (bilförmån) is supplied as the monthly schablon value you computed (Skatteverket's bilförmånsberäkning, including miljöbil and 30 000 km reductions); the API does not compute it from the car.
 - bike takes annual_market_value, not monthly_value: the server derives the monthly value with the 3 000 kr/year tax-free allowance. A monthly_value sent next to annual_market_value on a bike row is ignored.
 - valid_from / valid_to gate which runs pick the row up: a run derives the line when valid_from <= payment_date <= valid_to (valid_to omitted = open-ended). Both dates are inclusive; valid_to before valid_from is 400 VALIDATION_ERROR.
-- To stop a benefit that already fed a calculated run, PATCH is_active=false or set valid_to; DELETE on such a row keeps and deactivates it rather than removing it. Either way the derived line stays on a draft run until POST /salary-runs/{id}/calculate is called again, which drops it (#2695).
+- A car is in the pay of the whole calendar month it ends in (IL 61 kap. 9 §): it also counts on a payment_date after valid_to in the same month, unless another car of the employee goes on longer.
+- To stop a benefit that already fed a calculated run, set valid_to: a correction of an earlier month reads the register again and still finds it. With is_active=false, or a DELETE (which keeps and deactivates such a row), that correction is calculated without it. Either way an open run keeps its derived line until POST /salary-runs/{id}/calculate is called again (#2695).
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -958,15 +959,17 @@ Example response `200`:
 
 Patches the supplied fields: description, monthly_value, valid_from, valid_to (null clears it), is_active, metadata, and for bike rows annual_market_value (the server re-derives monthly_value). benefit_type is not patchable: delete and recreate to change the kind. Mandatory Idempotency-Key. Dry-runnable: the preview is the merged row.
 
-**Use when:** The förmånsvärde changes (new schablon for the year, a new bike price), the benefit ends (set valid_to), or you want to pause it without losing the row (is_active=false).
-**Do not use for:** Changing the benefit kind (delete + create). Editing the derived line on one specific run: edit the payslip line on that run instead, the register stays as is.
+**Use when:** The benefit ends (set valid_to), its value was entered wrong, or you want to pause it without losing the row (is_active=false).
+**Do not use for:** A new value from a date, such as a car's for a new year: set valid_to on this row and POST a new one from that date, or a correction of an earlier month is calculated with the new value. Changing the benefit kind (delete + create). Editing the derived line on one specific run: edit the payslip line on that run instead, the register stays as is.
 
 **Pitfalls:**
 - Idempotency-Key is mandatory; calls without it return 400.
 - valid_from and valid_to are checked against the MERGED stored+patched pair: a valid_to-only patch that predates the stored valid_from is 400 VALIDATION_ERROR (field valid_to).
 - annual_market_value is accepted on bike rows only (400 otherwise) and overrides any monthly_value in the same body.
+- A change to a car that leaves monthly_value alone keeps in metadata.value_saved_at when the value was saved: a run goes by it to say that the value is an earlier year's.
 - The förmånsvärde is added to the tax and arbetsgivaravgift basis at :calculate; a change here does not recompute an open run. Call POST /salary-runs/{id}/calculate afterwards.
-- To stop a benefit that a calculated run already consumed, set is_active=false or valid_to here; DELETE on such a row also keeps and deactivates it rather than removing it. Either way the derived line stays on a draft run until POST /salary-runs/{id}/calculate is called again, which drops it (#2695).
+- A car is in the pay of the whole calendar month it ends in (IL 61 kap. 9 §): it also counts on a payment_date after valid_to in the same month, unless another car of the employee goes on longer.
+- To stop a benefit that a calculated run already consumed, set valid_to: a correction of an earlier month reads the register again and still finds it. With is_active=false, or a DELETE (which keeps and deactivates such a row), that correction is calculated without it. Either way an open run keeps its derived line until POST /salary-runs/{id}/calculate is called again (#2695).
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -1035,7 +1038,9 @@ Example response `200`:
     "valid_from": "2026-01-01",
     "valid_to": "2026-06-30",
     "is_active": true,
-    "metadata": {},
+    "metadata": {
+      "value_saved_at": "2026-01-05T09:12:00Z"
+    },
     "created_at": "2026-01-05T09:12:00Z",
     "updated_at": "2026-06-02T14:40:00Z"
   },
@@ -1055,13 +1060,13 @@ Example response `200`:
 
 Removes the benefit from the employee, the same operation the dashboard performs. A row that no payslip line derives from is hard-deleted; a row that a calculated run already derived a line from is kept and switched off (is_active=false) so the line keeps its provenance. Answers 200 with the outcome, 404 NOT_FOUND when no such row exists on the employee. Mandatory Idempotency-Key. Dry-runnable: the preview is the row that would be removed.
 
-**Use when:** A benefit was registered by mistake, or it ends and you do not need it listed as active any more. If it has been used by a calculated run it is deactivated rather than deleted.
-**Do not use for:** Ending a benefit on a date while keeping it active until then: PATCH valid_to. Removing the derived line from one run: edit that run's payslip lines.
+**Use when:** A benefit was registered by mistake. If it has been used by a calculated run it is deactivated rather than deleted.
+**Do not use for:** Ending a benefit, also one that has ended already: PATCH valid_to, so that a correction of a month it was in still has it. Removing the derived line from one run: edit that run's payslip lines.
 
 **Pitfalls:**
 - Idempotency-Key is mandatory.
 - Answers 200 with { employee_benefit_id, deleted, deactivated }. A benefit that a payslip line already derives from is never hard-deleted: it is kept and switched off (deleted=false, deactivated=true), so the chain from a booked verifikat back to its förmån stays intact (BFL 5 kap 6-7 §). A second DELETE of a gone id returns 404 NOT_FOUND; a second DELETE of a deactivated row answers deactivated=true again.
-- Removing or deactivating a benefit does not recompute an open run: the derived line stays on a draft run until POST /salary-runs/{id}/calculate is called again, which drops it (#2695). A booked run is never changed.
+- Removing or deactivating a benefit does not recompute an open run: the derived line stays on a draft run until POST /salary-runs/{id}/calculate is called again, which drops it (#2695). A booked run is never changed, but a correction of it is calculated without the removed benefit, and its warnings say so.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -2274,6 +2279,7 @@ Books all draft trips with trip_date in [from, to] as one milersättning verifik
 - from and to must be in the same calendar year: the schablon is per year. A cross-year range is 400 VALIDATION_ERROR.
 - A period with trips for more than one employee (owner trips count as one) is refused with 400 MILEAGE_MIXED_EMPLOYEES: pass employee_id and book each person separately, so every verifikat names its motpart (BFL 5 kap 7 §).
 - entry_date must fall in an open, unlocked fiscal period, otherwise 400 PERIOD_LOCKED.
+- An entry_date in the räkenskapsår right after the latest one, at most three months ahead, creates that year with the booking (the dry run names it in opens_fiscal_year), unless the latest is the company's first, is shorter than twelve months and can be extended. Any other date without a fiscal year answers 400 PERIOD_LOCKED as well.
 - A counter_account the legal form does not allow for these trips is 400 MILEAGE_COUNTER_ACCOUNT_NOT_ALLOWED with details.allowed.
 - Booked is final: a booked trip cannot be edited or deleted. Correct by reversing the verifikat.
 - Send the dry run's preview_token on the commit so the booking equals what was shown; without it the commit books whatever is draft at that moment.
@@ -3653,7 +3659,7 @@ Returns the payroll settings that drive new salary runs: pay day (salary_pay_day
 - salary_deviation_period is snapshotted onto each salary run at creation: changing it never moves a run that already exists. Set it before the first run of a new month. Switching from same_month to previous_month makes the next run read no deviations: the previous run already read its pay month, and this month's days belong to the run after it. That run gets an empty window, deviation_period_start the day after deviation_period_end (a December run after a November run that read November: 2026-12-01..2026-11-30); it pays the fixed salary, deducts and pays no absence or worked days, and its AGI has no frånvarouppgifter except late days carried to it. An hourly employee's hours_worked (sent with POST /salary-runs/{id}/employees or set with PATCH /salary-runs/{id}/employees/{employeeId}) is still paid on that run, and POST /salary-runs/{id}/calculate names it in warnings: hours that November's run already paid, or that are in the worked days January reads, are then paid twice, so leave hours_worked off that run unless no other run pays those hours. January then reads December. Switching from previous_month to same_month makes the next run also read the month the previous run left unread: its window starts the day after the previous month's run window ended (at most 62 days).
 - salary_pay_day only drives the default payment_date of NEW runs (the day of the pay month, 1-28 so it exists in every month). Existing runs keep their payment_date; override per run on POST /salary-runs.
 - salary_voucher_series is an alias for company_settings.default_voucher_series_per_source_type.salary_payment. Writes MERGE that one key into the per-source-type map; the other source types keep their letters. The default company layout books salaries on K.
-- preferred_payment_format: pain001 (ISO 20022) is the default; bg_lb (Bankgirot Leverantörsbetalningar / Lön) is being retired by the banks during 2026, so only pick it for a customer whose bank still accepts LB files.
+- preferred_payment_format: pain001 (ISO 20022) is the default; bg_lb is the format of Bankgirot's services Leverantörsbetalningar and Löner, closed on 4 December 2026, so only pick it for a customer whose bank takes LB files itself, as Svea Bank does.
 - salary_calculation_policy holds the company's calculation conventions (beräkningsprinciper). Every key defaults to the historical Accounted behaviour; a customer migrated from Fortnox usually wants partial_month=annual_calendar_days (månadslön × 12 / 365 per calendar day employed), sick_rate=annual_hourly (timlön = månadslön × 12 / (52 × veckoarbetstid) for sjuklön), long_leave=calendar_after_five_workdays (leave longer than five working days deducted per calendar day at månadslön × 12 / 365, a whole month = the monthly salary) and, with salary_net_rounding, net_rounding=nearest. Compare one historical payslip before switching.
 - A PATCH of salary_calculation_policy is merged key by key into the stored policy (omitted keys keep their value); the response and the stored value always carry all eight keys. It is not snapshotted onto existing runs at creation: the conventions are read at :calculate and frozen into the run's calculation_params, so a draft recalculated after a change follows the new conventions and a calculated run does not.
 - short_leave_rate is how VAB, tjänstledighet utan lön and föräldraledighet are deducted wherever they are priced per working day: every VAB day, and the other two under long_leave=workdays or in an episode of at most five working days under calendar_after_five_workdays (longer episodes stay per calendar day). daily_divisor = månadslön / dagdivisor per day weighted by hours (the historical value), annual_hourly = per absent hour at månadslön × 12 / (52 × veckoarbetstid), the timlön of sick_rate=annual_hourly.
@@ -3744,7 +3750,7 @@ Patches the payroll settings: salary_pay_day (1-28), salary_deviation_period (sa
 - salary_deviation_period is snapshotted onto each salary run at creation: changing it never moves a run that already exists. Set it before the first run of a new month. Switching from same_month to previous_month makes the next run read no deviations: the previous run already read its pay month, and this month's days belong to the run after it. That run gets an empty window, deviation_period_start the day after deviation_period_end (a December run after a November run that read November: 2026-12-01..2026-11-30); it pays the fixed salary, deducts and pays no absence or worked days, and its AGI has no frånvarouppgifter except late days carried to it. An hourly employee's hours_worked (sent with POST /salary-runs/{id}/employees or set with PATCH /salary-runs/{id}/employees/{employeeId}) is still paid on that run, and POST /salary-runs/{id}/calculate names it in warnings: hours that November's run already paid, or that are in the worked days January reads, are then paid twice, so leave hours_worked off that run unless no other run pays those hours. January then reads December. Switching from previous_month to same_month makes the next run also read the month the previous run left unread: its window starts the day after the previous month's run window ended (at most 62 days).
 - salary_pay_day only drives the default payment_date of NEW runs (the day of the pay month, 1-28 so it exists in every month). Existing runs keep their payment_date; override per run on POST /salary-runs.
 - salary_voucher_series is an alias for company_settings.default_voucher_series_per_source_type.salary_payment. Writes MERGE that one key into the per-source-type map; the other source types keep their letters. The default company layout books salaries on K.
-- preferred_payment_format: pain001 (ISO 20022) is the default; bg_lb (Bankgirot Leverantörsbetalningar / Lön) is being retired by the banks during 2026, so only pick it for a customer whose bank still accepts LB files.
+- preferred_payment_format: pain001 (ISO 20022) is the default; bg_lb is the format of Bankgirot's services Leverantörsbetalningar and Löner, closed on 4 December 2026, so only pick it for a customer whose bank takes LB files itself, as Svea Bank does.
 - salary_calculation_policy holds the company's calculation conventions (beräkningsprinciper). Every key defaults to the historical Accounted behaviour; a customer migrated from Fortnox usually wants partial_month=annual_calendar_days (månadslön × 12 / 365 per calendar day employed), sick_rate=annual_hourly (timlön = månadslön × 12 / (52 × veckoarbetstid) for sjuklön), long_leave=calendar_after_five_workdays (leave longer than five working days deducted per calendar day at månadslön × 12 / 365, a whole month = the monthly salary) and, with salary_net_rounding, net_rounding=nearest. Compare one historical payslip before switching.
 - A PATCH of salary_calculation_policy is merged key by key into the stored policy (omitted keys keep their value); the response and the stored value always carry all eight keys. It is not snapshotted onto existing runs at creation: the conventions are read at :calculate and frozen into the run's calculation_params, so a draft recalculated after a change follows the new conventions and a calculated run does not.
 - short_leave_rate is how VAB, tjänstledighet utan lön and föräldraledighet are deducted wherever they are priced per working day: every VAB day, and the other two under long_leave=workdays or in an episode of at most five working days under calendar_after_five_workdays (longer episodes stay per calendar day). daily_divisor = månadslön / dagdivisor per day weighted by hours (the historical value), annual_hourly = per absent hour at månadslön × 12 / (52 × veckoarbetstid), the timlön of sick_rate=annual_hourly.

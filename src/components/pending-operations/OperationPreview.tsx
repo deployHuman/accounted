@@ -46,10 +46,11 @@ import { REPRESENTATION_BASE_PER_PERSON } from '@/lib/vat/representation-cap'
 import { voucherLineViews, type PostingLineLike } from '@/lib/bookkeeping/voucher-line-view'
 import DocumentViewerPane from '@/components/bookkeeping/DocumentViewerPane'
 import { complianceWarningOf, type ComplianceWarning } from './vocabulary'
+import { addedToRunFacts, changedEmployeeFacts, newEmployeeFacts } from './employee-facts'
 import { formatPreviewNumber } from './preview-facts'
 import { Fact, FactGroupLabel, FactList, FactRows, PreviewBlock, PreviewDensityContext, ReviewTitleContext, ValueChange, factValueText, useIsTemplate } from './preview-parts'
 import { VTD_CLASS, VTH_CLASS } from '@/components/ui/dry-table'
-import { proposalFacts, recurringScheduleValue, voucherFacts, withoutAccountsInChart } from './review-model'
+import { openedYearFact, proposalFacts, recurringScheduleValue, voucherFacts, withoutAccountsInChart } from './review-model'
 import type { VoucherWarning } from '@/lib/bookkeeping/voucher-plausibility'
 
 // The subset of a PendingOperation the preview actually reads. operation_type
@@ -511,7 +512,8 @@ interface PreviewSupplierInvoiceLine {
 /**
  * A supplier invoice read from the inbox, on the review template: the fields
  * a person checks against the file, the invoice rows with the account each
- * is booked on, and the sums. The other surfaces keep the generic preview.
+ * is booked on, and the sums. A credit note registered on its own states the
+ * verifikat too. The other surfaces keep the generic preview.
  */
 function SupplierInvoicePreview({ data }: { data: Record<string, unknown> }) {
   const t = useTranslations('pending')
@@ -557,6 +559,7 @@ function SupplierInvoicePreview({ data }: { data: Record<string, unknown> }) {
       <AccrualFacts data={data} />
       <FactRows groups={[totals]} totalsFrom={0} />
       {slp.length > 0 && <FactRows groups={[slp]} />}
+      {isEntryPreview(data.journal_entry) && <VoucherPreview data={data.journal_entry} showSeries={statesSeries(data.journal_entry)} />}
     </div>
   )
 }
@@ -1178,8 +1181,21 @@ const ENTRY_LIST_COMPACT = 3
 const FREE_TEXT_FIELDS = new Set(['voucher_description', 'employee_note', 'decision_note'])
 
 // Whom and when a proposal is about, and nothing of what it does: a card that
-// states no more says so as well.
-const CONTEXT_FIELDS = new Set(['employee_name', 'date_from', 'date_to'])
+// states no more says so as well. An employee's terms are what a salary run
+// takes over from the register (set_run_salary, add_salary_run_employee).
+const CONTEXT_FIELDS = new Set([
+  'employee_name',
+  'first_name',
+  'last_name',
+  'date_from',
+  'date_to',
+  'salary_type',
+  'monthly_salary',
+  'hourly_rate',
+  'employment_degree',
+  'tax_table_number',
+  'tax_column',
+])
 
 function isHandle(key: string, value: unknown): boolean {
   return !FREE_TEXT_FIELDS.has(key) && isUuid(value)
@@ -1344,6 +1360,7 @@ function GenericPreview({ data, detail = false }: { data: Record<string, unknown
           )}
         </FactList>
       )}
+      <FactRows groups={[openedYearFact(data)]} />
       {nothingStated}
     </div>
   )
@@ -1735,6 +1752,12 @@ export function OperationPreview({
         return <GenericPreview data={accrualReplanAsChanges(op.preview_data)} detail={detail} />
       case 'create_accrual_schedule':
         return <GenericPreview data={newAccrualFacts(op.preview_data)} detail={detail} />
+      case 'create_employee':
+        return <GenericPreview data={newEmployeeFacts(op.preview_data, op.params)} detail={detail} />
+      case 'update_employee':
+        return <GenericPreview data={changedEmployeeFacts(op.preview_data)} detail={detail} />
+      case 'add_salary_run_employee':
+        return <GenericPreview data={addedToRunFacts(op.preview_data)} detail={detail} />
       case 'register_absence':
       case 'decide_absence_request':
         return <AbsencePreview data={op.preview_data} detail={detail} />

@@ -2925,6 +2925,7 @@ const RPC_NO_FISCAL_YEAR_CODES: ReadonlySet<string> = new Set([
   'BULK_BOOK_NO_FISCAL_PERIOD',
   'BATCH_NO_FISCAL_PERIOD',
   'FISCAL_PERIOD_NOT_FOUND',
+  'SETOFF_NO_FISCAL_PERIOD',
 ])
 
 /**
@@ -2932,19 +2933,24 @@ const RPC_NO_FISCAL_YEAR_CODES: ReadonlySet<string> = new Set([
  * want of a räkenskapsår and the booking has opened that year
  * (openNextFiscalYear). The RPCs look the year up before their first write,
  * so the refused call changed nothing. `date` is for the RPC whose refusal
- * does not name the day.
+ * does not name the day. A day behind the lock date opens no year: the answer
+ * is then an error, the lock date trigger's own refusal.
  */
 async function callOpeningNextFiscalYear<R extends PostingRpcAnswer>(
   booking: { supabase: SupabaseClient; companyId: string; date?: string },
   fn: string,
   link: SqlBusinessEventLink | undefined,
   call: (eventParams: BusinessEventRpcParams | Record<string, never>) => PromiseLike<R>,
-): Promise<R> {
+): Promise<R | PostingRpcAnswer> {
   const answer = await callWithBusinessEvents(fn, link, call)
   const refusal = answer.data as { ok?: boolean; code?: string; details?: { tx_date?: string } } | null
   if (answer.error || refusal?.ok !== false || !RPC_NO_FISCAL_YEAR_CODES.has(refusal.code ?? '')) return answer
   const date = refusal.details?.tx_date ?? booking.date
-  if (!date || !(await openNextFiscalYear(booking.supabase, booking.companyId, date))) return answer
+  try {
+    if (!date || !(await openNextFiscalYear(booking.supabase, booking.companyId, date))) return answer
+  } catch (error) {
+    return { data: null, error: error as Error }
+  }
   return callWithBusinessEvents(fn, link, call)
 }
 
@@ -3264,8 +3270,12 @@ export async function commitSupplierInvoiceVoucherLink(
   return { data, error: null }
 }
 
-/** Set-off links: the credit first, then each invoice; amounts above zero. */
-export type SupplierCreditSetoffLinks = ReadonlyArray<{ supplierInvoiceId: string; amount: number }>
+/**
+ * Set-off links: the credit first, then each invoice; amounts above zero.
+ * remainingAfter is what the caller read that the link leaves, below zero on
+ * the credit: the database refuses the set-off when it leaves anything else.
+ */
+export type SupplierCreditSetoffLinks = ReadonlyArray<{ supplierInvoiceId: string; amount: number; remainingAfter: number }>
 
 export type SupplierCreditSetoffCommit =
   | { outcome: 'posted'; entry: JournalEntry }
@@ -3302,7 +3312,7 @@ export async function commitSupplierCreditSetoff(
     p_company_id: companyId,
     p_user_id: userId,
     p_entry_id: draft.id,
-    p_links: links.map((link) => ({ supplier_invoice_id: link.supplierInvoiceId, amount: link.amount })),
+    p_links: links.map((link) => ({ supplier_invoice_id: link.supplierInvoiceId, amount: link.amount, remaining_after: link.remainingAfter })),
     p_commit_method: defaultCommitMethod(actor),
     p_actor_type: actor?.type ?? null,
     p_actor_label: actor?.label ?? null,
@@ -3381,7 +3391,7 @@ export async function commitCounterpartySetoff(
   userId: string,
   input: CounterpartySetoffInput,
 ): Promise<PostingRpcAnswer> {
-  const { data, error } = await callWithBusinessEvents('book_counterparty_setoff', input.businessEvents, (events) =>
+  const { data, error } = await callOpeningNextFiscalYear({ supabase, companyId, date: input.setoffDate }, 'book_counterparty_setoff', input.businessEvents, (events) =>
     rpcWithActor(supabase, 'book_counterparty_setoff', {
       p_company_id: companyId,
       p_setoff_id: input.setoffId,

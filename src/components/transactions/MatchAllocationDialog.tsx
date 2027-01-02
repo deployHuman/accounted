@@ -35,6 +35,9 @@ import { useToast } from '@/components/ui/use-toast'
 import { outcomeToast, type AnswerWarning } from '@/components/common/outcome-toast'
 import { BankHeldPaymentNotes, useBankHeldPaymentWarnings } from '@/components/payments/BankHeldPaymentNotes'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
+import { bookedDuplicateOf } from '@/lib/transactions/booked-duplicate-answer'
+import type { BookedDuplicateCandidate } from '@/lib/transactions/booking-duplicate-detection'
+import DuplicateBookingDialog from './DuplicateBookingDialog'
 import { OtherPaymentQuestion } from './OtherPaymentQuestion'
 import { readOtherPayment, type OtherPayment } from './other-payment'
 import { formatAmount, formatCurrency, formatDate, cn, isValidExchangeRate, chunk } from '@/lib/utils'
@@ -65,10 +68,10 @@ import {
   type PasteSkipReason,
 } from '@/lib/invoices/invoice-number-paste'
 import { beslutFileIsForCompany, readBeslutFile } from '@/lib/invoices/rot-rut-beslut-file'
-import { openAmountAsked } from '@/lib/invoices/amount-due'
+import { openAmountAsked, openAmountOnPaper } from '@/lib/invoices/amount-due'
 import { loadOpenRotRutPayoutRequests, type OpenRotRutPayoutRequest } from '@/lib/invoices/open-rot-rut-payout-requests'
 import { expectedRotRutPayoutAmount } from '@/lib/invoices/rot-rut-payout-matching'
-import { isFilledInAmount, paysAskedAmounts } from '@/lib/transactions/split-match'
+import { isFilledInAmount, leavesPartUnpaid, readingThatFillsRow } from '@/lib/transactions/split-match'
 import { invoiceNumberOf } from '@/lib/bookkeeping/invoice-number'
 import { effectiveOrgNumber } from '@/lib/company/org-number'
 import { useAccounts, useCompanySettings } from '@/lib/reference-data/hooks'
@@ -132,6 +135,11 @@ export type AllocationTransaction = Pick<TransactionWithInvoice, 'id' | 'amount'
   currency: string
 }
 
+/** The request of someone who has seen the verifikat the duplicate question names. */
+function withSeenDuplicate(body: object, seen: BookedDuplicateCandidate): string {
+  return JSON.stringify({ ...body, force: true, expected_duplicate_journal_entry_id: seen.journal_entry_id })
+}
+
 interface MatchAllocationDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -153,7 +161,8 @@ interface MatchAllocationDialogProps {
  *
  * `remaining` is in the invoice's own `currency` (USD, EUR, etc.). `asked` is
  * what the invoice asks to be paid of it (openAmountAsked): whole kronor under
- * öresavrundning, else the same figure.
+ * öresavrundning, else the same figure. `onPaper` is what the customer's own
+ * papers leave of it (openAmountOnPaper), which differs once part is credited.
  * `exchangeRate` is the invoice's SEK-per-foreign-unit at invoicing time:
  * used to compute the default SEK amount for cross-currency rows so the
  * user doesn't have to mental-math the FX (PR #607).
@@ -165,6 +174,7 @@ interface AllocationCandidate {
   counterpartyName: string
   remaining: number
   asked: number
+  onPaper?: number
   total: number
   currency: string
   exchangeRate: number | null
@@ -278,9 +288,9 @@ function owedInRowCurrency(candidate: AllocationCandidate, rowCurrency: string):
   return isValidExchangeRate(candidate.exchangeRate) ? sekOfForeign(candidate.remaining, candidate.exchangeRate) : null
 }
 
-/** Whether the bank row is what the picked invoices ask for together (paysAskedAmounts), all in its currency. */
-function rowPaysWhatIsAsked(candidates: AllocationCandidate[], rowAmount: number, rowCurrency: string): boolean {
-  return candidates.every((c) => c.currency === rowCurrency) && paysAskedAmounts(rowAmount, candidates)
+/** What the bank row pays each picked invoice, when it is what they ask for together (readingThatFillsRow), all in its currency. */
+function amountsThatFillRow(candidates: AllocationCandidate[], rowAmount: number, rowCurrency: string) {
+  return candidates.every((c) => c.currency === rowCurrency) ? readingThatFillsRow(rowAmount, candidates) : null
 }
 
 /** A pasted invoice as a dialog row: the same shape a click adds. */
@@ -343,6 +353,17 @@ export default function MatchAllocationDialog({
   // The bank names another payment on the row than one of the invoices picked:
   // asked after the refusal, and "Matcha ändå" puts the answer in the request.
   const [otherPayment, setOtherPayment] = useState<(OtherPayment & { answered: boolean }) | null>(null)
+  // The payment looks booked from another copy of its bank row
+  // (TRANSACTION_BOOK_POSSIBLE_DUPLICATE): asked over the split, which stays as it is.
+  const [bookedDuplicate, setBookedDuplicate] = useState<{ candidate: BookedDuplicateCandidate; cashAccountId: string | null } | null>(null)
+  // The row the dialog is open on, null once it is closed (closeThisSplit).
+  const openRow = useRef<string | null>(null)
+  useEffect(() => {
+    openRow.current = open ? transaction?.id ?? null : null
+    return () => {
+      openRow.current = null
+    }
+  }, [open, transaction?.id])
   const [linking, setLinking] = useState(false)
   // Paste a list of invoice numbers (#75): hundreds picked in one go.
   const [pasteOpen, setPasteOpen] = useState(false)
@@ -404,6 +425,7 @@ export default function MatchAllocationDialog({
       counterpartyName: r.customer?.name ?? t('unknown_customer'),
       remaining: Number(r.remaining_amount ?? r.total ?? 0),
       asked: openAmountAsked(r),
+      onPaper: openAmountOnPaper(r),
       total: Number(r.total ?? 0),
       currency: r.currency,
       exchangeRate: r.exchange_rate != null ? Number(r.exchange_rate) : null,
@@ -561,6 +583,7 @@ export default function MatchAllocationDialog({
       setAppliedSearch('')
       setExplaining(null)
       setExplainingAcknowledged(false)
+      setBookedDuplicate(null)
       setPasteOpen(false)
       setPasteText('')
       setPasteResult(null)
@@ -634,7 +657,7 @@ export default function MatchAllocationDialog({
   const owedTotal = useMemo(() => {
     const picked = Object.values(drafts)
     // Paid as asked, the row leaves no gap: the öre are not a fee or a receivable.
-    if (rowPaysWhatIsAsked(picked.map((d) => d.candidate), txAmountAbs, txCurrency)) return txAmountAbs
+    if (amountsThatFillRow(picked.map((d) => d.candidate), txAmountAbs, txCurrency)) return txAmountAbs
     return sumOre(picked.map((d) => owedInRowCurrency(d.candidate, txCurrency) ?? parseAmount(d.amount)))
   }, [drafts, txAmountAbs, txCurrency])
   const feeGap =
@@ -866,8 +889,9 @@ export default function MatchAllocationDialog({
       // amount someone typed is theirs, so then every row stays as it is.
       const untouched = Object.values(prev).every((d) => isFilledInAmount(parseAmount(d.amount), d.candidate))
       const picked = Object.values(next)
-      if (!hasExtraRows && untouched && rowPaysWhatIsAsked(picked.map((d) => d.candidate), txAmountAbs, txCurrency)) {
-        for (const draft of picked) next[draft.candidate.id] = { ...draft, amount: formatAmountInput(draft.candidate.asked) }
+      const owed = amountsThatFillRow(picked.map((d) => d.candidate), txAmountAbs, txCurrency)
+      if (!hasExtraRows && untouched && owed) {
+        for (const draft of picked) next[draft.candidate.id] = { ...draft, amount: formatAmountInput(owed(draft.candidate)) }
       }
       return next
     })
@@ -1027,13 +1051,19 @@ export default function MatchAllocationDialog({
     let cancelled = false
     const context = kind === 'customer_invoice' ? 'invoice' : 'supplier_invoice'
     const handle = setTimeout(async () => {
-      try {
+      const dryRun = async (body: string) => {
         const res = await fetch(`/api/transactions/${transactionId}/match-batch?dry_run=true`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: previewBody,
+          body,
         })
-        const json = await res.json().catch(() => null)
+        return { res, json: await res.json().catch(() => null) }
+      }
+      try {
+        let { res, json } = await dryRun(previewBody)
+        // Bokför asks whether the payment is in the books already; the lines show here either way.
+        const duplicate = bookedDuplicateOf(json)
+        if (duplicate) ({ res, json } = await dryRun(withSeenDuplicate(JSON.parse(previewBody), duplicate)))
         if (cancelled) return
         const lines = (json as { data?: { expected_lines?: PostingLineLike[] } } | null)?.data?.expected_lines
         setVoucherPreview(
@@ -1052,7 +1082,8 @@ export default function MatchAllocationDialog({
   }, [previewBody, transactionId, kind])
   const shownPreview = previewBody && voucherPreview?.body === previewBody ? voucherPreview : null
 
-  async function handleConfirm() {
+  /** `seen`: the verifikat the person has answered is another payment (Bokför ändå). */
+  async function handleConfirm(seen?: BookedDuplicateCandidate) {
     if (!transaction) return
     // PR #607 round-1 review: require balanced. Undershoot is no longer
     // allowed because it leaves the bank line short of tx_abs and breaks
@@ -1075,11 +1106,17 @@ export default function MatchAllocationDialog({
       const response = await fetch(`/api/transactions/${transaction.id}/match-batch`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(requestBody),
+        body: seen ? withSeenDuplicate(requestBody, seen) : JSON.stringify(requestBody),
       })
 
       if (!response.ok) {
         const body = await response.json().catch(() => null)
+        const candidate = bookedDuplicateOf(body)
+        if (candidate) {
+          const { cash_account_id } = (body as { error: { details: { cash_account_id?: string | null } } }).error.details
+          setBookedDuplicate({ candidate, cashAccountId: cash_account_id ?? null })
+          return
+        }
         const code = (body as { error?: { code?: string; details?: unknown } } | null)?.error?.code
         if (code === 'BATCH_TX_POSSIBLE_DUPLICATE') {
           // The pre-flight missed it (or the set changed since): show the
@@ -1111,7 +1148,7 @@ export default function MatchAllocationDialog({
         variant: 'success',
       }, answer?.warnings, locale))
       onSuccess()
-      onOpenChange(false)
+      closeThisSplit()
     } catch (err) {
       setSubmitError(
         getErrorMessage(err, {
@@ -1121,6 +1158,23 @@ export default function MatchAllocationDialog({
     } finally {
       setSubmitting(false)
     }
+  }
+
+  /**
+   * The dialog can be closed while an answer is on the way, and another split
+   * opened: a late answer leaves that split be.
+   */
+  function closeThisSplit() {
+    if (!transaction || openRow.current !== transaction.id) return
+    setBookedDuplicate(null)
+    onOpenChange(false)
+  }
+
+  /** The row was linked or ignored instead of split: nothing is left to split. */
+  function settledElsewhere(title: string, description: string) {
+    toast({ title, description, variant: 'success' })
+    onSuccess()
+    closeThisSplit()
   }
 
   /**
@@ -1161,13 +1215,10 @@ export default function MatchAllocationDialog({
         setLinkError(getErrorMessage(json, { context: 'transaction', statusCode: res.status }))
         return
       }
-      toast({
-        title: t('already_booked_link_success_title'),
-        description: t('already_booked_link_success_description', { labels: explainingLabels }),
-        variant: 'success',
-      })
-      onSuccess()
-      onOpenChange(false)
+      settledElsewhere(
+        t('already_booked_link_success_title'),
+        t('already_booked_link_success_description', { labels: explainingLabels }),
+      )
     } catch (err) {
       setLinkError(getErrorMessage(err, { context: 'transaction' }))
     } finally {
@@ -1191,7 +1242,7 @@ export default function MatchAllocationDialog({
         .filter(
           (c) =>
             c.currency === txCurrency &&
-            parseAmount(drafts[c.id]?.amount ?? '') < roundOre(Math.min(c.remaining, c.asked)) - TOLERANCE,
+            leavesPartUnpaid(parseAmount(drafts[c.id]?.amount ?? ''), c),
         )
         .map((c) => c.label)
     : []
@@ -2029,7 +2080,7 @@ export default function MatchAllocationDialog({
             {t('cancel')}
           </Button>
           <Button
-            onClick={handleConfirm}
+            onClick={() => void handleConfirm()}
             // Confirm requires sum == tx_abs exactly (within rounding).
             // Anything else lets the JE diverge from the bank line and
             // breaks reconciliation. PR #607 round-1 review fix.
@@ -2040,6 +2091,22 @@ export default function MatchAllocationDialog({
           </Button>
         </DialogFooter>
       </DialogContent>
+      {bookedDuplicate && (
+        <DuplicateBookingDialog
+          candidate={bookedDuplicate.candidate}
+          processing={submitting}
+          onCancel={() => setBookedDuplicate(null)}
+          onBookAnyway={() => {
+            setBookedDuplicate(null)
+            void handleConfirm(bookedDuplicate.candidate)
+          }}
+          matchTransaction={{ id: transaction.id, cash_account_id: bookedDuplicate.cashAccountId, currency: transaction.currency }}
+          onMatched={(_transactionId, _journalEntryId, label) =>
+            settledElsewhere(t('already_booked_link_success_title'), t('already_booked_link_success_description', { labels: label }))
+          }
+          onIgnored={() => settledElsewhere(t('duplicate_ignored_title'), t('duplicate_ignored_description'))}
+        />
+      )}
     </Dialog>
   )
 }

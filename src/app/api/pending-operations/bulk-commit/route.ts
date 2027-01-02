@@ -7,6 +7,7 @@ import { pinnedApprovalClient } from '@/lib/pending-operations/approval-client'
 import { approvalStanding } from '@/lib/pending-operations/approval-standing'
 import { getErrorEntry } from '@/lib/errors/structured-errors'
 import { oldestStagedFirst } from '@/lib/pending-operations/commit-order'
+import { skipsDuplicateCheck } from '@/lib/pending-operations/duplicate-skip'
 import { recordAppApproval } from '@/lib/pending-operations/record-app-approval'
 import { sharedAcknowledgmentGroup } from '@/lib/pending-operations/shared-acknowledgment'
 import { createAttestDecisionBatch } from '@/lib/supplier-invoices/attest-decision-notify'
@@ -106,6 +107,14 @@ export const POST = withRouteContext(
           })
           continue
         }
+        if (skipsDuplicateCheck(op)) {
+          results.push({
+            id,
+            status: 'skipped',
+            error: 'Hoppar över kontrollen mot dubbel bokföring. Öppna förslaget och godkänn det för sig.',
+          })
+          continue
+        }
 
         // Past the budget nothing more is claimed: the page sends these
         // again in its next request, rather than the platform cutting a
@@ -169,7 +178,7 @@ export const POST = withRouteContext(
           const mapped =
             personRefusalText(result.error) ??
             commitRefusalAnswer(result).messageSv ??
-            refusalForPerson(result.error, result.http_status ?? 500)
+            refusalForPerson(result.error, result.http_status ?? 500, result.operation_status)
           results.push(
             result.status === 'rejected' && result.auto_rejected
               ? { id, status: 'rejected', error: mapped }

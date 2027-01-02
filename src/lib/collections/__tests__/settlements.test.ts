@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { CollectionsSettlement, CollectionsSettlementLine } from '@accounted/connect-contract'
+import { BY_THE_PERSON, lockedThroughJanuary, lookupsOver, opened, PERSON, TODAY, unopenedYear } from '@/lib/bookkeeping/__tests__/unopened-year'
+import { runWithActor } from '@/lib/bookkeeping/actor-context-node'
 import { sumOre } from '@/lib/money'
 import { createMemorySupabase, type MemorySupabase } from './memory-supabase'
 import { CollectionsError } from '../errors'
@@ -425,6 +427,52 @@ describe('bookSettlement', () => {
     vi.mocked(findFiscalPeriod).mockResolvedValue(null)
     const id = await storedSettlement()
     expect(await bookSettlement(deps(), COMPANY, id, null)).toMatchObject({ outcome: 'needs_mapping', reason: 'no_fiscal_period' })
+  })
+
+  it("opens a payout day's räkenskapsår for the person who books it, never for the automatic booking", async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: TODAY })
+    try {
+      const years = () => mem.rows('fiscal_periods')
+      const book = async (paymentDate: string, person: boolean, locked = false) => {
+        mem = createMemorySupabase()
+        seedWorld()
+        for (const [table, rows] of Object.entries(unopenedYear(COMPANY))) mem.seed(table, rows)
+        if (locked) Object.assign(mem.rows('company_settings')[0]!, lockedThroughJanuary(COMPANY)[0])
+        vi.mocked(findFiscalPeriod).mockImplementation(lookupsOver(years).findFiscalPeriod)
+        const id = await storedSettlement(providerSettlement({ paymentDate, settlementDate: paymentDate }))
+        return runWithActor(person ? PERSON : { type: 'cron', label: 'cron.collections_sync' }, () =>
+          bookSettlement(deps(), COMPANY, id, person ? { userId: USER } : null),
+        )
+      }
+      expect(await book('2027-01-04', true)).toMatchObject({ ok: true, journalEntryId: 'je-d1' })
+      expect(opened(years())).toEqual(BY_THE_PERSON)
+      expect(vi.mocked(createJournalEntry).mock.calls[0]![3].fiscal_period_id).toBe(years()[1]!.id)
+
+      vi.mocked(createJournalEntry).mockClear()
+      const noYear = { outcome: 'needs_mapping', reason: 'no_fiscal_period' }
+      expect(await book('2027-01-04', false)).toMatchObject(noYear)
+      expect(opened(years())).toEqual([])
+      expect(await book('2028-01-04', true)).toMatchObject(noYear)
+      expect(opened(years())).toEqual([])
+      // Behind the lock date it waits for a person, as in a year that is there.
+      expect(await book('2027-01-04', true, true)).toMatchObject({ outcome: 'needs_mapping', reason: 'period_locked' })
+      expect(opened(years())).toEqual([])
+      // A lock date nobody could read says nothing about the day: the payout stays as it was, to be booked again.
+      adapter.settlementDocument.mockImplementationOnce(async () => {
+        mem.failures.set('company_settings:select', { message: 'connection reset' })
+        return fakePdfDocument('Avrakning-7731.pdf')
+      })
+      await expect(book('2027-01-04', true)).rejects.toThrow('could not be read')
+      expect(mem.rows('collection_settlements')[0]).toMatchObject({ status: 'received' })
+      expect(opened(years())).toEqual([])
+      // Its settlement document is asked for first: without one nothing is booked, and no year is opened.
+      adapter.settlementDocument.mockRejectedValue(new CollectionsError('no document yet', { code: 'CONNECTOR_UPSTREAM_ERROR', retryable: true }))
+      expect(await book('2027-01-04', true)).toEqual({ ok: false, outcome: 'document_unavailable' })
+      expect(opened(years())).toEqual([])
+      expect(createJournalEntry).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('waits for a settlement document the provider has not written yet, without changing the status', async () => {

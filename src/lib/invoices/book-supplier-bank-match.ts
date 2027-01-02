@@ -187,6 +187,12 @@ export interface BookSupplierBankMatchArgs {
   force?: boolean
   expectedJournalEntryId?: string | null
   /**
+   * The verifikat the caller asked about itself, and that the person said is
+   * another payment (the batch's booked-duplicate guard, which records it):
+   * not asked about again. Any other verifikat still is.
+   */
+  answeredDuplicateId?: string | null
+  /**
    * The payment order a BANK_ROW_NAMES_OTHER_PAYMENT refusal named, from a
    * person who says the row pays this invoice all the same. Apart from
    * `force`, which answers for a verifikat.
@@ -431,7 +437,7 @@ async function runSupplierBankMatch(
       transactionAmountSek: transaction.amount_sek ?? null,
       transactionExchangeRate: transaction.exchange_rate ?? null,
       cashAccountId: transaction.cash_account_id ?? null,
-    }, { skipClaimed: true })
+    }, { skipClaimed: true, ...(args.answeredDuplicateId ? { excludeJournalEntryIds: [args.answeredDuplicateId] } : {}) })
     if (!args.force) {
       if (candidate) return { ok: false, code: 'MATCH_SI_POSSIBLE_DUPLICATE', details: { candidate } }
     } else if (!candidate || candidate.journal_entry_id !== args.expectedJournalEntryId) {
@@ -552,7 +558,14 @@ async function runSupplierBankMatch(
   // One open-period gate for every booking shape below: the entry generators
   // only return null for a date outside an open period, which the caller
   // could report as nothing better than a generic failure.
-  const fiscalPeriodId = await fiscalPeriodForBooking(supabase, companyId, transaction.date)
+  let fiscalPeriodId: string | null
+  try {
+    fiscalPeriodId = await fiscalPeriodForBooking(supabase, companyId, transaction.date)
+  } catch (err) {
+    // Answered as the posting's own refusal below: a caller may have registered the invoice by now.
+    if (!isBookkeepingError(err)) throw err
+    return { ok: false, code: (err as { code: string }).code, error: err }
+  }
   if (!fiscalPeriodId) {
     return {
       ok: false,

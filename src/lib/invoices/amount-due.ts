@@ -13,8 +13,8 @@
  */
 import { equalOre, roundOre } from '@/lib/money'
 import { isCreditNoteDocument } from '@/lib/bookkeeping/credit-note-state'
-import { partlyCredited } from '@/lib/bookkeeping/invoice-open-amount'
-import { getAmountToPay } from '@/lib/bookkeeping/invoice-rounding'
+import { partlyCredited, remainderToPay } from '@/lib/bookkeeping/invoice-open-amount'
+import { getAmountToPay, getDisplayTotal } from '@/lib/bookkeeping/invoice-rounding'
 import { oreSettlementResidual } from '@/lib/bookkeeping/ore-rounding'
 import type { CompanySettings, Invoice } from '@/types'
 
@@ -49,32 +49,17 @@ export type AmountDueInvoice = PayableInvoiceShape &
     deduction_reclaimed_total?: number | null
     paid_amount?: number | null
     remaining_amount?: number | null
+    /** The öre its payments hold, where the caller read them (withPaymentOre). */
+    payment_ore?: number | null
   }
-
-/**
- * The remainder of a partly paid invoice. `remaining_amount` is the ledger's
- * own figure (kept by the payment paths and the invoices_derive_remaining_amount
- * guard, net of any ROT/RUT deduction and plus any reclaimed part), so it wins;
- * the "Att betala" minus what was paid is only the fallback for a row without it.
- */
-export function partlyPaidRemainder(
-  invoice: Pick<AmountDueInvoice, 'paid_amount' | 'remaining_amount'>,
-  amountToPay: number,
-): number {
-  const remainder =
-    typeof invoice.remaining_amount === 'number'
-      ? invoice.remaining_amount
-      : amountToPay - (invoice.paid_amount ?? 0)
-  return Math.max(0, roundOre(remainder))
-}
 
 /**
  * The amount the invoice asks for right now, the figure every payment QR must
  * encode:
  *   - 0 when the document is not a payment request (isInvoicePayableStatus):
  *     paid, cancelled, credited, a credit note, proforma, quote, delivery note;
- *   - the remainder when it is partly paid or partly credited
- *     (partlyPaidRemainder);
+ *   - what is left to pay when it is partly paid or partly credited
+ *     (remainderToPay);
  *   - otherwise "Att betala" (öresavrundning, then the ROT/RUT deduction),
  *     the same figure the PDF totals block and the invoice email print.
  * Never negative; callers treat 0 as "nothing to pay, no QR".
@@ -84,22 +69,39 @@ export function invoiceAmountDue(
   company: Pick<CompanySettings, 'ore_rounding'> | null | undefined,
 ): number {
   if (!isInvoicePayableStatus(invoice)) return 0
-  const { toPay } = getAmountToPay(invoice, company)
-  if (invoice.status === 'partially_paid' || partlyCredited(invoice)) return partlyPaidRemainder(invoice, toPay)
-  return Math.max(0, roundOre(toPay))
+  if (invoice.status === 'partially_paid' || partlyCredited(invoice)) return remainderToPay(invoice, company)
+  return Math.max(0, roundOre(getAmountToPay(invoice, company).toPay))
 }
 
 /**
  * What an issued invoice asks to be paid of its open amount: invoiceAmountDue
- * when only öresavrundning separates the two (1 481 of 1 480,72), else the
- * open amount. A payment of either figure settles the invoice in full
- * (oreSettlementResidual), which is what makes them two readings of one debt.
+ * when only öresavrundning separates the two (1 481 of 1 480,72, and 981 of
+ * the 980,72 left when 500 is paid), else the open amount. A payment of either
+ * figure settles the invoice in full (oreSettlementResidual), which is what
+ * makes them two readings of one debt.
  * No company setting is read: an issued invoice carries its own choice.
  */
 export function openAmountAsked(invoice: AmountDueInvoice): number {
   const open = roundOre(Number(invoice.remaining_amount ?? invoice.total ?? 0))
   const asked = invoiceAmountDue(invoice, null)
   return oreSettlementResidual(open, asked) !== 0 ? asked : open
+}
+
+/**
+ * What is left of an invoice by the papers its customer holds: the "Att
+ * betala" it was sent with, less what is paid and credited. That is what the
+ * invoice asks for (openAmountAsked) until some of its rows are credited.
+ * After that it asks for the open amount to the öre, and the customer may as
+ * well take the kreditfaktura off the whole kronor: 2 005,51 kr sent as
+ * 2 006 kr, with 373,13 kr credited, asks for 1 632,38 and is paid with
+ * 1 632,87. Only for reading a payment that has come in, never for asking for
+ * one. A payment of either amount settles the invoice in full.
+ */
+export function openAmountOnPaper(invoice: AmountDueInvoice): number {
+  const asked = openAmountAsked(invoice)
+  if (!partlyCredited(invoice)) return asked
+  const left = roundOre(asked + getDisplayTotal(invoice, null).roundingDelta - (invoice.payment_ore ?? 0))
+  return left > 0 ? left : asked
 }
 
 /**

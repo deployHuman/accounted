@@ -48,6 +48,7 @@ import { bankRowRefusalCode, decideBankRowRebooking, type GatedBankRow } from '@
 import { findPayslipLineForClaim } from '@/lib/salary/expense-claim-lines'
 import {
   bankPaymentLetsBankRowPay,
+  readClaimsPaidByOwnVerifikat,
   readClaimsWithoutDebt,
   readLiveBankPaymentsForClaims,
   readPayslipLinesForClaims,
@@ -68,6 +69,7 @@ import {
   type PayoutDuplicateOverride,
   type PayoutDuplicateRefusal,
 } from '@/lib/expenses/payout-duplicate'
+import { paidByOwnVerifikat } from '@/lib/expenses/expense-payout-link'
 import { roundOre, sumOre } from '@/lib/money'
 import { expensePayoutDebits } from '@/lib/expenses/expense-payout-candidates'
 import { lineBalance } from '@/lib/bookkeeping/line-balance'
@@ -233,6 +235,7 @@ const REGISTER_CODES: Record<RegisterExpenseClaimFailure['code'], string> = {
   VAT_EXCEEDS_AMOUNT: 'EXPENSE_CLAIM_VAT_EXCEEDS_AMOUNT',
   INVALID_LINES: 'EXPENSE_CLAIM_INVALID_LINES',
   LINE_ON_LIABILITY_ACCOUNT: 'EXPENSE_CLAIM_LINE_ON_LIABILITY_ACCOUNT',
+  LIABILITY_ACCOUNT_NOT_ALLOWED: 'EXPENSE_CLAIM_LIABILITY_ACCOUNT_NOT_ALLOWED',
   FISCAL_PERIOD_NOT_FOUND: 'EXPENSE_CLAIM_NO_FISCAL_PERIOD',
   CLAIM_INSERT_FAILED: 'EXPENSE_CLAIM_SAVE_FAILED',
   COMPANY_NOT_FOUND: 'COMPANY_NOT_FOUND',
@@ -254,7 +257,9 @@ function registerFailure(ctx: OperationContext, failure: RegisterExpenseClaimFai
     ok: false,
     code,
     ...(failure.code === 'INVALID_LINES' && failure.detail ? { details: { reason: failure.detail } } : {}),
-    ...(failure.code === 'LINE_ON_LIABILITY_ACCOUNT' ? { details: { account: failure.account } } : {}),
+    ...(failure.code === 'LINE_ON_LIABILITY_ACCOUNT' || failure.code === 'LIABILITY_ACCOUNT_NOT_ALLOWED'
+      ? { details: { account: failure.account } }
+      : {}),
     ...(failure.code === 'INBOX_ITEM_NOT_SETTLED' ? { details: { journal_entry_id: failure.claim.journal_entry_id } } : {}),
     ...(failure.code === 'VOUCHER_POSTED_NOT_LINKED' ? { details: failure.details } : {}),
     ...(failure.code === 'KEPT_UNREAD' ? { details: { expense_claim_id: failure.claimId } } : {}),
@@ -641,9 +646,10 @@ export interface ExpensePayoutInput extends PayoutDuplicateOverride {
 
 /**
  * Read-only mirror of create_expense_payout_batch's checks, in its order:
- * each claim registered, its own verifikat posted, not on a payslip, one
- * claimant, all found; the transfer (bank-line mode) equal to the total; an
- * open, unlocked year; the accounts active in the chart.
+ * each claim registered, its own verifikat posted, not on a payslip, in no
+ * bank payment and not paid by its own verifikat, one claimant, all found; the
+ * transfer (bank-line mode) equal to the total; an open, unlocked year; the
+ * accounts active in the chart.
  */
 async function previewPayout(
   ctx: OperationContext,
@@ -705,6 +711,8 @@ async function previewPayout(
       details: { claim_id: inBankPayment, payment_order_id: payment.payment_order_id, payment_order_status: payment.status },
     }
   }
+  const [paidByOwn] = await readClaimsPaidByOwnVerifikat(supabase, companyId, claimIds)
+  if (paidByOwn) return paidByOwnVerifikat(...paidByOwn)
 
   const claimantKey = (c: (typeof claims)[number]) =>
     c.employee_id ?? `name:${(c.claimant_name ?? '').trim().toLowerCase()}`
@@ -782,6 +790,10 @@ function payoutFailure(
   if (result.code === 'BATCH_INSERT_FAILED' && result.error) {
     return { ok: false, code: 'EXPENSE_PAYOUT_FAILED', error: result.error }
   }
+  const { claim_id, journal_entry_id } = result.details ?? {}
+  if (result.code === 'ALREADY_PAID' && typeof claim_id === 'string' && typeof journal_entry_id === 'string') {
+    return paidByOwnVerifikat(claim_id, journal_entry_id)
+  }
   const code = PAYOUT_CODES[result.code] ?? 'EXPENSE_PAYOUT_FAILED'
   if (code === 'EXPENSE_PAYOUT_FAILED') {
     ctx.log.error('expense payout failed', new Error(result.detail ?? result.code))
@@ -822,10 +834,10 @@ async function refuseDuplicate(
 /** A preview that says which verifikat the caller's word goes past, for the approval card. */
 function withDismissed(
   preview: Extract<OperationOutcome<never>, { dryRun: true }>,
-  { dismissed }: Extract<PayoutDuplicateAnswer, { ok: true }>,
+  { dismissed, unread }: Extract<PayoutDuplicateAnswer, { ok: true }>,
 ): OperationOutcome<never> {
   if (!dismissed) return preview
-  return { ...preview, preview: { ...preview.preview, skipped_duplicate_check: { found: [dismissed], unread: false } } }
+  return { ...preview, preview: { ...preview.preview, skipped_duplicate_check: { found: [dismissed], unread } } }
 }
 
 const unreadWarning = ({ unread }: { unread: boolean }): { warnings?: OperationWarning[] } =>
@@ -839,7 +851,7 @@ export async function recordExpensePayout(
 ): Promise<OperationOutcome<ExpensePayoutResult>> {
   const override = { force, expected_duplicate_journal_entry_id }
   const check = async (total: number) =>
-    checkPayoutDuplicate(ctx, await recordedPayoutTarget(ctx.supabase, ctx.companyId, { ...input, total_sek: total }), override)
+    checkPayoutDuplicate(ctx, await recordedPayoutTarget(ctx.supabase, ctx.companyId, { ...input, total_sek: total }), input, override)
   try {
     if (options.dryRun) {
       const preview = await previewPayout(ctx, input, null)
@@ -931,7 +943,8 @@ export async function matchExpensePayout(
     const cashAccount = await resolveSettlementAccount(supabase, companyId, transaction.cash_account_id, txLog)
     const payout = { claim_ids: input.claim_ids, payout_date: transaction.date, cash_account: cashAccount }
     const row = { transaction_id: transaction.id, amount: transaction.amount }
-    const check = () => checkPayoutDuplicate({ ...ctx, log: txLog }, bookingTargetOf(transaction), input)
+    const check = () =>
+      checkPayoutDuplicate({ ...ctx, log: txLog }, bookingTargetOf(transaction), { ...payout, row_account: cashAccount }, input)
 
     if (options.dryRun) {
       const preview = await previewPayout(ctx, payout, row)

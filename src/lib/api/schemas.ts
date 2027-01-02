@@ -1116,12 +1116,27 @@ export const CreateInvoiceSchema = CreateInvoiceBaseSchema
   .superRefine(refineRotRutLineCompleteness)
   .superRefine(refineQuoteFields)
 
+// The text written on the editor's Mejl tab, saved with the document so the
+// send on its page uses it (lib/invoices/invoice-email-text.ts). The app's own
+// routes only: an API caller gives the text with the send instead.
+const SavedInvoiceEmailTextShape = {
+  email_subject: z.string().max(INVOICE_EMAIL_SUBJECT_MAX_LENGTH).nullable().optional(),
+  email_body: z.string().max(INVOICE_EMAIL_BODY_MAX_LENGTH).nullable().optional(),
+}
+
+/** POST /api/invoices: what the editor creates. */
+export const CreateInvoiceInAppSchema = CreateInvoiceBaseSchema
+  .extend(SavedInvoiceEmailTextShape)
+  .superRefine(refineRotRutLineCompleteness)
+  .superRefine(refineQuoteFields)
+
 // Update (edit) an existing DRAFT invoice in place. Same shape as create minus
 // `save_as_draft`: editing never (re)creates a draft or allocates a number, it
 // only rewrites the draft's header + line items. The PATCH route guards that the
 // target is still a draft (status='draft', no journal entry, not self-billed).
 export const UpdateInvoiceSchema = CreateInvoiceBaseSchema
   .omit({ save_as_draft: true, vat_breakdown: true })
+  .extend(SavedInvoiceEmailTextShape)
   .superRefine(refineRotRutLineCompleteness)
   .superRefine(refineQuoteFields)
 
@@ -1140,6 +1155,7 @@ export const CreateCreditNoteSchema = z.object({
   reason: z.string().optional(),
   // Absent: the credit note mirrors the whole invoice.
   lines: CreditNoteLinesSchema.optional(),
+  ...SavedInvoiceEmailTextShape,
 })
 
 // A date field of a form being filled in: empty means "not set yet"; an
@@ -1757,8 +1773,8 @@ export { INVOICE_EMAIL_BODY_MAX_LENGTH, INVOICE_EMAIL_SUBJECT_MAX_LENGTH }
  * This send's own email subject and message, in place of the company's
  * texts (Inställningar > Utskick) or the stock texts. For this send only:
  * never stored on the invoice, though the delivery history keeps the email
- * as it was sent. Same placeholders as the company texts. Empty or
- * whitespace-only = no override.
+ * as it was sent. Same placeholders as the company texts. Left out = the text
+ * saved on the invoice, if any; empty or whitespace-only = the company's.
  */
 export const InvoiceEmailOverrideShape = {
   email_subject: z
@@ -3920,6 +3936,18 @@ export const DashboardBulkBookSchema = BulkBookSchema.safeExtend({
 })
 
 /**
+ * An invoice's part of a bank row, in whole öre: match_batch_allocate writes
+ * it on the verifikat's line and the payment row as it is, where a fee, a debt
+ * or a payout on the row is rounded first. Rounded here, so that a sum the
+ * client added up (10.299999999999999) goes on as the öre it stands for.
+ */
+const allocatedAmount = z
+  .number()
+  .refine(atMostTwoDecimals, 'At most two decimals')
+  .overwrite(roundOre)
+  .positive('Allocation amount must be greater than 0')
+
+/**
  * Allocate one bank transaction across N customer OR N supplier invoices.
  * Backed by the match_batch_allocate PL/pgSQL RPC, which builds a single
  * combined verifikat (samlingsverifikation) and inserts N payment rows.
@@ -3935,12 +3963,12 @@ export const MatchBatchSchema = z
             // Strictly positive: zero or negative is rejected at the schema
             // layer (PR #603 review) so the RPC's BATCH_INVALID_AMOUNT path
             // is only reachable from non-HTTP callers.
-            amount: z.number().positive('Allocation amount must be greater than 0'),
+            amount: allocatedAmount,
           }),
           z.object({
             kind: z.literal('supplier_invoice'),
             supplier_invoice_id: uuid,
-            amount: z.number().positive('Allocation amount must be greater than 0'),
+            amount: allocatedAmount,
           }),
         ], {
           // Every guard branches on kind: say which id goes with which.
@@ -3963,8 +3991,15 @@ export const MatchBatchSchema = z
     // user reviewed. The route re-detects the set and refuses force unless
     // the ids match, so an automation cannot sweep through force=true
     // without ever consulting the vouchers (same binding as
-    // MatchInvoiceSchema.expected_journal_entry_id).
-    expected_journal_entry_ids: z.array(uuid).max(10).optional(),
+    // MatchInvoiceSchema.expected_journal_entry_id). Bare in the MCP tool's
+    // listed schema, as the two ids below.
+    expected_journal_entry_ids: z
+      .array(z.string().refine((id) => uuid.safeParse(id).success, 'Must be a UUID'))
+      .refine((ids) => ids.length <= 10, 'At most 10 ids')
+      .optional(),
+    // With force: the verifikat a TRANSACTION_BOOK_POSSIBLE_DUPLICATE answer
+    // named (details.candidate.journal_entry_id), as on categorize.
+    expected_duplicate_journal_entry_id: z.string().refine((id) => uuid.safeParse(id).success, 'Must be a UUID').optional(),
     // Supplier batches: book past BANK_ROW_NAMES_OTHER_PAYMENT, as
     // MatchSupplierInvoiceSchema.expected_payment_order_id. Bare in the MCP
     // tool's listed schema, as the fee rows below.
@@ -4045,11 +4080,12 @@ export const MatchBatchSchema = z
       .optional(),
   })
   .superRefine((data, ctx) => {
-    if (data.force && !(data.expected_journal_entry_ids?.length)) {
+    if (data.force && !data.expected_journal_entry_ids?.length && !data.expected_duplicate_journal_entry_id) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['expected_journal_entry_ids'],
-        message: 'expected_journal_entry_ids is required when force=true',
+        message:
+          'expected_journal_entry_ids is required when force=true (or expected_duplicate_journal_entry_id, for the voucher TRANSACTION_BOOK_POSSIBLE_DUPLICATE names)',
       })
     }
     if (data.fees?.length) {
@@ -5079,9 +5115,9 @@ export const CreateFiscalPeriodSchema = z.object({
   period_start: isoDate,
   period_end: isoDate,
 }).refine(
-  (data) => data.period_start < data.period_end,
+  (data) => data.period_start <= data.period_end,
   {
-    message: 'Period start must be before period end',
+    message: 'Period end must not be before period start',
     path: ['period_end'],
   }
 )
@@ -6506,10 +6542,10 @@ export const EmployeeBenefitTypeSchema = z.enum(['bike', 'car', 'meals', 'housin
  * The bound is INCLUSIVE (`>=`): valid_to === valid_from is a legal single-day
  * benefit, and the run-calculation window is inclusive at both ends too
  * (`valid_from <= payment_date` AND `valid_to IS NULL OR valid_to >=
- * payment_date`, lib/salary/run-calculation.ts). A NULL/omitted valid_to means
- * an open-ended benefit and stays legal. Only a strictly earlier valid_to is
- * rejected. Shared with the routes so the schema 400 and the route's
- * merged-state 400 say the same thing.
+ * payment_date`, a car in its last month apart: lib/salary/benefits.ts
+ * benefitsOnPayday). A NULL/omitted valid_to means an open-ended benefit and
+ * stays legal. Only a strictly earlier valid_to is rejected. Shared with the
+ * routes so the schema 400 and the route's merged-state 400 say the same thing.
  */
 export const BENEFIT_PERIOD_ORDER_MESSAGE =
   '"Gäller till" måste vara samma dag som eller efter "Gäller från". Lämna fältet tomt för en löpande förmån.'
@@ -7492,6 +7528,10 @@ export const CreateExpenseClaimSchema = z
     }),
     employee_id: uuid.optional().nullable(),
     claimant_name: z.string().trim().max(200).optional(),
+    /** Which accounts are allowed depends on who is owed: the service decides (mayOweClaimantOn). */
+    liability_account: accountNumberSchema.optional().describe(
+      "The account the person is owed on, when they have one of their own: a 28xx account in the chart, e.g. \"2894\" (not 2898, nor one a company card books on). Omit it to use the account the person's latest expense claim is on, or for their first one 2820 (employee), 2893 (AB owner), 2890 (förening member). An enskild firma owner is always on 2018.",
+    ),
     document_id: uuid.optional().nullable(),
     inbox_item_id: uuid.optional().nullable(),
     /** Kostnadsställe/projekt for the claim's cost lines: the generated cost
@@ -7601,6 +7641,7 @@ export const DecideEmployeeExpenseReportSchema = z.discriminatedUnion('decision'
     amount: CreateExpenseClaimSchema.shape.amount,
     vat_amount: CreateExpenseClaimSchema.shape.vat_amount,
     expense_account: CreateExpenseClaimSchema.shape.expense_account,
+    liability_account: CreateExpenseClaimSchema.shape.liability_account,
     dimensions: CreateExpenseClaimSchema.shape.dimensions,
     reverse_charge: CreateExpenseClaimSchema.shape.reverse_charge,
     lines: CreateExpenseClaimSchema.shape.lines,

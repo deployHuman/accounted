@@ -98,6 +98,7 @@ import { committingOperationId, runInOperationCommit } from './commit-scope'
 import { recordOperationDecision } from '@/lib/suggestion-log/operation'
 import type { ApprovalDoor } from '@/lib/suggestion-log/approval-door'
 import { APPROVER_KEY, approverRecord } from './approver'
+import { skipsDuplicateCheck } from './duplicate-skip'
 import { emitProposalsResolved } from './events'
 import {
   correctionBusinessEvents,
@@ -215,6 +216,7 @@ import {
   BookingReviewRequiredError,
   BookkeepingDatabaseError,
   DimensionValidationError,
+  failedBeforeDraft,
   isBookkeepingError,
   ACCOUNTS_NOT_IN_CHART,
   BOOKKEEPING_DATABASE_ERROR,
@@ -232,7 +234,7 @@ import {
 import { maskPersonnummerInText } from '@/lib/salary/personnummer-format'
 import { PartialCommitError } from '@/lib/pending-operations/errors'
 import { fixableRefusalFor } from './fixable-refusals'
-import { knownRefusal, thrownReason, thrownRefusal, withoutDatabaseText } from './thrown-refusal'
+import { knownRefusal, thrownReason, thrownReasonSv, thrownRefusal, withoutDatabaseText } from './thrown-refusal'
 import { approveFirstRefusal, unregisteredValues, valuesMissingIn, type MissingDimensionValue } from './approve-first'
 import { getEmailService, type EmailService } from '@/lib/email/service'
 import { sendOutcome } from '@/lib/email/send-outcome'
@@ -340,7 +342,7 @@ import { COLLECTIONS_BATCH_TYPE } from '@/lib/collections/batch'
 import { batchApprovalRefusal, commitCollectionsDailyBatch } from '@/lib/collections/batch-commit'
 import { REMINDER_BATCH_TYPE } from '@/lib/reminders/batch'
 import { commitReminderDailyBatch, reminderBatchApprovalRefusal, reminderBatchItemsToSend } from '@/lib/reminders/batch-commit'
-import type { AnyOperation, OperationOutcome } from '@/lib/operations/types'
+import type { AnyOperation, OperationOutcome, OperationWarning } from '@/lib/operations/types'
 import type {
   TransactionCategory,
   EntityType,
@@ -559,22 +561,6 @@ function readFailureKeepsPending(error: unknown, companyId: string, read: string
  */
 function failedForNow(err: unknown): boolean {
   return isOutage(err) || isTransientFailure(err, err instanceof Error ? err.message : String(err))
-}
-
-/**
- * The reads createDraftEntry makes before it writes the draft, and the period
- * lookup in front of it. Only a posting that starts with its draft may ask:
- * after an earlier write the same failure says nothing about that write.
- */
-const READS_BEFORE_DRAFT: ReadonlySet<string> = new Set([
-  'find_fiscal_period',
-  'load_fiscal_period',
-  'resolve_account_ids',
-  'resolve_voucher_series',
-])
-
-function failedBeforeDraft(err: unknown): err is BookkeepingDatabaseError {
-  return err instanceof BookkeepingDatabaseError && READS_BEFORE_DRAFT.has(err.operation)
 }
 
 /**
@@ -1830,7 +1816,11 @@ async function commitCreateSupplier(
   }
 
   // The insert the dashboard and v1 make (lib/suppliers/create-supplier.ts).
-  const outcome = await createSupplier({ supabase, companyId, userId, log }, validated.data)
+  // A card for the same org number made since the proposal refuses it, unless
+  // the proposal says a second one is meant.
+  const outcome = await createSupplier({ supabase, companyId, userId, log }, validated.data, {
+    allowDuplicate: params.allow_duplicate === true,
+  })
   if (!outcome.ok) {
     const entry = getErrorEntry(outcome.code)
     return {
@@ -4221,10 +4211,13 @@ async function commitMatchTransactionInvoice(
     if (outcome.error instanceof AccountsNotInChartError) throw outcome.error
     if (outcome.error) {
       if (outcome.partialPostedIds) {
+        // The payment can be posted too: only its read back failed.
+        const paymentId = outcome.error instanceof BookkeepingDatabaseError ? outcome.error.postedEntryId : undefined
         throw new PartialCommitError(
-          `The invoice's sale is booked, but match_transaction_invoice stopped after it: ${thrownReason(outcome.error)}`,
-          outcome.partialPostedIds,
+          `Fakturan är nu bokförd, men betalningen blev inte klar: ${thrownReasonSv(outcome.error)}`,
+          { ...outcome.partialPostedIds, ...(paymentId ? { payment_journal_entry_id: paymentId } : {}) },
           outcome.error,
+          `The invoice's sale is booked, but match_transaction_invoice stopped after it: ${thrownReason(outcome.error)}.`,
         )
       }
       throw outcome.error
@@ -4257,7 +4250,7 @@ async function commitMatchTransactionInvoice(
 }
 
 type VoucherLinkOutcome =
-  | { ok: true; result: LinkInvoiceToVoucherResult | LinkSupplierInvoiceToVoucherResult }
+  | { ok: true; result: LinkInvoiceToVoucherResult | LinkSupplierInvoiceToVoucherResult; warnings?: OperationWarning[] }
   | { ok: false; code: string }
 
 /**
@@ -4294,6 +4287,7 @@ function voucherLinkOutcomeToResult(outcome: VoucherLinkOutcome): ExecutorResult
       ...('registrationJournalEntryId' in outcome.result && outcome.result.registrationJournalEntryId
         ? { registration_journal_entry_id: outcome.result.registrationJournalEntryId }
         : {}),
+      ...(outcome.warnings ? { warnings: outcome.warnings } : {}),
     },
   }
 }
@@ -5328,8 +5322,12 @@ async function commitCreateSupplierInvoiceFromInbox(
   userId: string,
   companyId: string,
   params: Record<string, unknown>,
-  /** The inbox's own proposal: it registers only an item still waiting (convertInboxItemToSupplierInvoice's requireOpenItem). */
-  opts: { requireOpenItem?: boolean } = {},
+  opts: {
+    /** The inbox's own proposal: it registers only an item still waiting (convertInboxItemToSupplierInvoice's requireOpenItem). */
+    requireOpenItem?: boolean
+    /** When it was staged: a credit note of the same amount registered since is one its card did not name. */
+    stagedAt?: string
+  } = {},
 ): Promise<ExecutorResult> {
   const staged = stagedConversion(params)
   if (!staged.ok) {
@@ -5345,7 +5343,11 @@ async function commitCreateSupplierInvoiceFromInbox(
     { supabase, companyId, userId, log },
     staged.inboxItemId,
     staged.body,
-    { approvedTotal: staged.approvedTotal, ...(opts.requireOpenItem ? { requireOpenItem: true } : {}) },
+    {
+      approvedTotal: staged.approvedTotal,
+      ...(staged.ownCredit ? { ownCredit: true, stagedAt: opts.stagedAt } : {}),
+      ...(opts.requireOpenItem ? { requireOpenItem: true } : {}),
+    },
   )
   if (!outcome.ok) return inboxConversionFailure(outcome, staged.inboxItemId, companyId)
   if (outcome.dryRun) return { data: outcome.preview }
@@ -7606,16 +7608,13 @@ async function commitReconciliationResidual(
 // ── Public dispatcher ────────────────────────────────────────────
 
 /**
- * Who staged this proposal, when an agent or a key did and its params carry
- * the word to go past a duplicate warning: allow_duplicate, force, or the
- * payment of the same amount and date it says has been seen. An answer the
- * approver gives in the app is not in the params, and is theirs.
+ * Who staged this proposal, when an agent or a key did and it skips the check
+ * for double booking (skipsDuplicateCheck). An answer the approver gives in
+ * the app is not in the params, and is theirs.
  */
 function skipRequestOf(op: PendingOperation): ProposalStager | null {
   if (!op.actor_type || op.actor_type === 'user') return null
-  const params = (op.params ?? {}) as Record<string, unknown>
-  const asked = params.allow_duplicate === true || params.force === true || typeof params.expected_journal_entry_id === 'string'
-  if (!asked) return null
+  if (!skipsDuplicateCheck(op)) return null
   return { pending_operation_id: op.id, user_id: op.user_id, actor_type: op.actor_type, actor_label: op.actor_label ?? null }
 }
 
@@ -8121,6 +8120,7 @@ async function commitPendingOperationInner(
           ? await commitRegisterBookedSupplierInvoice(supabase, userId, companyId, pendingOp.params)
           : await commitCreateSupplierInvoiceFromInbox(supabase, userId, companyId, pendingOp.params, {
               requireOpenItem: isInboxProposal(pendingOp),
+              stagedAt: pendingOp.created_at,
             })
         break
       case 'credit_supplier_invoice':

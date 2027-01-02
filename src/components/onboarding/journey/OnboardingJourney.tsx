@@ -192,6 +192,8 @@ interface OnboardingJourneyProps {
    *  before it; the browser's previous page is no answer, since /login and
    *  /select-company send this user straight back here. */
   backHref?: string | null
+  /** The byrå creates the company as a year-end client (årskund), chosen before the journey. */
+  annualClient?: boolean
 }
 
 export default function OnboardingJourney({
@@ -204,6 +206,7 @@ export default function OnboardingJourney({
   hasPendingInvite = false,
   companySearchEnabled = false,
   backHref = null,
+  annualClient = false,
 }: OnboardingJourneyProps) {
   const router = useRouter()
   const t = useTranslations('onboarding')
@@ -588,6 +591,7 @@ export default function OnboardingJourney({
       },
       ticLookup: s.ticLookup,
       besideCompanyIds,
+      annualClient,
     })
       .then((result) => {
         timers.forEach((id) => window.clearTimeout(id))
@@ -643,7 +647,7 @@ export default function OnboardingJourney({
         setSubmitErrorText(getErrorMessage(err, { locale: locale as ErrorLocale, fallback: t('journey_err_generic') }))
         dispatch({ type: 'SUBMIT_FAILED', code: 'generic' })
       })
-  }, [state, t, teamId, locale, besideCompanyIds])
+  }, [state, t, teamId, locale, besideCompanyIds, annualClient])
 
   /* ── derived display ──────────────────────────────────────────── */
 
@@ -1683,8 +1687,8 @@ function FyEndStep({
   // "14 månader · förlängt första år", on the option itself and not only in
   // the band's hover note: a touch screen has no hover, and the extended
   // year went unnamed there.
-  const lengthLabel = (months: number) =>
-    `${t('journey_fyend_months', { count: months })}${
+  const lengthLabel = ({ date, months }: FirstYearEndOption) =>
+    `${date === startDate ? t('journey_fyend_one_day') : t('journey_fyend_months', { count: months })}${
       months > 12
         ? ` · ${t('journey_fyend_extended')}`
         : months < 12
@@ -1706,7 +1710,7 @@ function FyEndStep({
             ? `${formatDate(startDate)} – ${formatDate(preview.date)}`
             : t('journey_fyend_start_label', { date: formatDate(startDate) })
         }
-        note={preview ? lengthLabel(preview.months) : options.length === 0 ? t('journey_fyend_none') : ''}
+        note={preview ? lengthLabel(preview) : options.length === 0 ? t('journey_fyend_none') : ''}
       />
       <div className="jny-chips" style={{ marginTop: 20 }}>
         {options.map((o) => (
@@ -1718,7 +1722,7 @@ function FyEndStep({
             onClick={() => onPick(o)}
           >
             {formatDate(o.date)}
-            <span className="jny-rec">{lengthLabel(o.months)}</span>
+            <span className="jny-rec">{lengthLabel(o)}</span>
           </button>
         ))}
         {!calendarOnly ? (

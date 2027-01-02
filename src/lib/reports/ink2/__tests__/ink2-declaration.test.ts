@@ -193,6 +193,8 @@ function makeSupabase(options?: {
                   },
                   error: null,
                 }),
+                // No year before this one (priorYearDeficit).
+                limit: () => ({ maybeSingle: async () => ({ data: null, error: null }) }),
               }),
             }),
           }),
@@ -779,6 +781,16 @@ describe('generateINK2Declaration: prior-year deficit (INK2S 4.14 a)', () => {
       const result = await generateINK2Declaration(anySupabase(makeSupabase()), COMPANY_ID, PERIOD_ID)
       expect(result.warnings.some((w) => w.includes('underskott på 84000 kr'))).toBe(true)
     }
+  })
+
+  it('says that last year was not checked when it could not be read, and only says it', async () => {
+    const checked = await generateINK2Declaration(anySupabase(makeSupabase()), COMPANY_ID, PERIOD_ID)
+    vi.mocked(priorYearDeficit).mockResolvedValueOnce('unread')
+    const unread = await generateINK2Declaration(anySupabase(makeSupabase()), COMPANY_ID, PERIOD_ID)
+
+    const added = unread.warnings.filter((w) => !checked.warnings.includes(w))
+    expect(added).toEqual([expect.stringMatching(/^Kunde inte kontrolleras: .*punkt 4\.14a/)])
+    expect({ ...unread, warnings: checked.warnings }).toEqual(checked)
   })
 
   it('files a company without register rows exactly as before (byte-identical SRU)', async () => {
@@ -2021,6 +2033,33 @@ describe('generateINK2Declaration: uppräkning on återförda periodiseringsfond
     )
   })
 
+  it.each([
+    [30_000, 1_200, /60000 kr.*bara minskat med 30000 kr.*på minskningen: 1200 kr.*ska den vara 2400 kr/],
+    // As much as was återfört, or more: no fond falls, and nothing else says that one was återförd.
+    [80_000, 0, /60000 kr.*inte minskat.*på minskningen: 0 kr.*ska den vara 2400 kr/],
+  ])('says that 4.6d can be too low when %d kr is set aside on the account of a fond that is återförd', async (setAside, filed, warning) => {
+    // Set aside for 2020 and återförd in full over 8819, with this year's avsättning on 2120 too.
+    const fond = {
+      ...row('2120', 'Periodiseringsfond 2020', -setAside),
+      opening_credit: 60_000,
+      period_debit: 60_000,
+    }
+    stubTrialBalances(
+      [...CLOSED_ROWS, fond],
+      [
+        ...PRE_CLOSING_ROWS.map((r) => (r.account_number === '8811' ? row('8811', r.account_name, 100_000 + setAside) : r)),
+        fond,
+        row('8819', 'Återföring från periodiseringsfonder', -60_000),
+      ],
+    )
+
+    const result = await generateINK2Declaration(anySupabase(makeSupabase()), COMPANY_ID, PERIOD_ID)
+
+    expect(result.ink2r['7420']).toBe(60_000)
+    expect(result.ink2s['7673']).toBe(filed)
+    expect(plain(result.warnings)).toContainEqual(expect.stringMatching(warning))
+  })
+
   it('leaves 4.6d to the user when the fond year cannot be told, and says so', async () => {
     stubTrialBalances(withReturnedFond(CLOSED_ROWS, false), withReturnedFond(PRE_CLOSING_ROWS, true))
 
@@ -2087,6 +2126,34 @@ describe('generateINK2Declaration: the booked tax against the declared överskot
 
     expect(result.ink2r['7528']).toBe(104_236)
     expect(result.warnings.some((w) => w.includes(TAX_WARNING))).toBe(false)
+  })
+
+  it('holds the booked tax against the tax after the skattereduktion för gåva entered as 1.16', async () => {
+    // 20,6 % of 506 000 is 104 236 kr; a gåva underlag of 10 000 kr takes 2 060 kr of it.
+    const booked = (tax: number) => (rows: TrialBalanceRow[]) =>
+      rows.map((r) => {
+        if (r.account_number === '8910' && r.closing_debit > 0) return row('8910', r.account_name, tax)
+        if (r.account_number === '2512') return row('2512', r.account_name, -tax)
+        if (r.account_number === '2099' && r.closing_credit > 0) return row('2099', r.account_name, -(502_000 - tax))
+        return r
+      })
+    const declare = (tax: number, fieldValues: Record<string, unknown>) => {
+      stubTrialBalances(booked(tax)(CLOSED_ROWS), booked(tax)(PRE_CLOSING_ROWS))
+      return generateINK2Declaration(
+        anySupabase(makeSupabase({ periodStart: '2026-01-01', periodEnd: '2026-12-31', fieldValues: { '8041': true, '8045': true, ...fieldValues } })),
+        COMPANY_ID, PERIOD_ID,
+      )
+    }
+    const taxWarning = (result: { warnings: string[] }) => result.warnings.find((w) => w.includes(TAX_WARNING))
+
+    const reduced = await declare(102_176, { '1581': 10_000 })
+    expect(taxWarning(reduced)).toBeUndefined()
+    expect(reduced.gavaUnderlag).toBe(10_000)
+    expect(taxWarning(await declare(104_236, { '1581': 10_000 }))).toContain('minus skattereduktionen för gåva (2060 kr) är 102176 kr')
+
+    const without = await declare(104_236, {})
+    expect(taxWarning(without)).toBeUndefined()
+    expect(without).not.toHaveProperty('gavaUnderlag')
   })
 
   it('reads the tax booked on an underkonto of 8910 as the year\'s tax', async () => {
@@ -2334,6 +2401,8 @@ describe('generateINK2Declaration: upplysningar om årsredovisningen (INK2S 8040
 
     expect(result.arsredovisningUpplysningar).toEqual({ uppdragstagare: null, revision: null })
     expect(result.warnings).toContainEqual(expect.stringContaining('Upplysningarna om årsredovisningen är inte besvarade'))
+    // The year-end step opens only while the year can be closed: the warning names the page that always asks.
+    expect(result.warnings).toContainEqual(expect.stringContaining('Svara under Kontrollera på sidan Inkomstdeklaration'))
     expect(result.sruBlockers).toEqual([])
     expect(generateSRUSubmission(result).blanketterSru).not.toMatch(/#UPPGIFT 804[0145] /)
   })

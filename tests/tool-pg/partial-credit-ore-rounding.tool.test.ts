@@ -4,7 +4,8 @@
  * 199,95 = 999,75, asked for as 1 000: the verifikat puts 1 000 on 1510 and
  * the 0,25, without moms, on 3740. A credit of some of the hours takes back
  * their own net and moms to the öre, and whatever settles the rest takes the
- * 0,25, once. A credit of all of a paid invoice gives back what was paid.
+ * 0,25, once. A credit of all of a paid invoice gives back what was paid. Paid
+ * in part, the rest is what is left of the 1 000.
  *
  * Every step goes through the application's own doors: the invoice is issued,
  * credited, paid (the app, the API, the agent, a bank row), refunded and
@@ -66,6 +67,7 @@ import { tools } from '@/extensions/general/mcp-server/server'
 import { reverseEntry } from '@/lib/bookkeeping/engine'
 import { todayIsoStockholm } from '@/lib/dates/iso'
 import { createCreditNoteDraft, creditInvoice, draftPartialCredit } from '@/lib/invoices/credit-invoice'
+import { paidByCustomer, withPaymentOre } from '@/lib/invoices/paid-by-customer'
 import { refundCreditNote, type RefundCreditNoteRow } from '@/lib/invoices/refund-credit-note'
 import { sumOre } from '@/lib/money'
 import { commitPendingOperation } from '@/lib/pending-operations/commit'
@@ -171,6 +173,23 @@ const THREE_RATES: Sale = {
     { quantity: 7, price: 14.99, net: 104.93, rate: 6, vat: 6.3 },
   ],
 }
+/** Work of 1 305,90 + 326,48 and material of 298,50 + 74,63: 2 005,51, asked for as 2 006. */
+const WORK_AND_MATERIAL: Sale = {
+  net: 1604.4,
+  vat: 401.11,
+  total: 2005.51,
+  rows: [
+    { quantity: 2, price: 652.95, net: 1305.9, rate: 25, vat: 326.48 },
+    { quantity: 2, price: 149.25, net: 298.5, rate: 25, vat: 74.63 },
+  ],
+}
+/** The work at 1 305,72 + 326,43: 2 005,28, asked for as 2 005. */
+const CHEAPER_WORK: Sale = {
+  net: 1604.22,
+  vat: 401.06,
+  total: 2005.28,
+  rows: [{ quantity: 2, price: 652.86, net: 1305.72, rate: 25, vat: 326.43 }, WORK_AND_MATERIAL.rows[1]!],
+}
 /** 400,40 + 100,10: 500,50, asked for as 501. */
 const FIVE_HOURS: Sale = { net: 400.4, vat: 100.1, total: 500.5, rows: [{ quantity: 5, price: 80.08, net: 400.4, rate: 25, vat: 100.1 }] }
 /** 800 + 200: nothing to round. */
@@ -243,6 +262,17 @@ async function issuedExact(c: Company) {
     ],
   })
   return stored(c, TEN_HOURS, entryId)
+}
+
+/** issuedExact, marked as sent from here: the customer's copy is known to ask for 1 000. */
+async function sentExact(c: Company) {
+  const invoice = await issuedExact(c)
+  await getPool().query(
+    `INSERT INTO public.invoice_deliveries (company_id, user_id, invoice_id, channel, status, sent_at)
+     VALUES ($1, $2, $3, 'manual', 'marked_sent', now())`,
+    [c.companyId, c.userId, invoice.id],
+  )
+  return invoice
 }
 
 type CreditedLines = Array<[row: string, quantity: number]>
@@ -371,6 +401,13 @@ async function invoice(id: string) {
   )
   const row = rows[0]!
   return { status: row.status, total: Number(row.total), remaining: Number(row.remaining), ore: row.ore === null ? null : Number(row.ore) }
+}
+
+/** What the invoice page, the PDF and the betalningsbekräftelse say the customer has paid. */
+async function statedAsPaid(c: Company, id: string): Promise<number> {
+  const { data, error } = await supabase.from('invoices').select('id, status, document_type, total, paid_amount').eq('id', id).single()
+  if (error) throw error
+  return paidByCustomer(await withPaymentOre(supabase, c.companyId, data), data.total)
 }
 
 /** The payment verifikat of the invoice, stornoed. */
@@ -559,6 +596,21 @@ describe('the rest of a partly credited invoice with öresavrundning, paid', () 
     expect(await owed(c)).toEqual(both(0))
     expect(await ledger(c)).toEqual({ '1930': amount, ...SEVEN_HOURS, ...(ore === undefined ? {} : { '3740': ore }) })
     expect(await invoice(id)).toMatchObject({ status: 'paid', remaining: 0 })
+    expect(await statedAsPaid(c, id)).toBe(amount)
+  })
+
+  it.each([
+    // 2 006 and 2 005 asked for, less the 373,13 of the material.
+    ['up', WORK_AND_MATERIAL, 1632.87],
+    ['down', CHEAPER_WORK, 1631.87],
+  ])('the material credited, rounded %s: the invoice says what the bank row says', async (_way, sale, amount) => {
+    const c = await company()
+    const { id, rows } = await issued(c, sale)
+    await credit(c, id, [[rows[1]!, 2]])
+    await payByBank(c, id, amount)
+    expect(await owed(c)).toEqual(both(0))
+    expect((await ledger(c))['1930']).toBe(amount)
+    expect(await statedAsPaid(c, id)).toBe(amount)
   })
 
   it('200 first: 500,07 is left, then nothing', async () => {
@@ -613,6 +665,43 @@ describe('the rest of a partly credited invoice with öresavrundning, paid', () 
     expect(await invoice(last)).toMatchObject({ status: 'sent', total: -699.82, ore: -0.25 })
     expect(await owed(c)).toEqual(both(0))
     expect(await ledger(c)).toEqual({})
+  })
+})
+
+describe('the rest of an invoice with öresavrundning paid in part: together the whole kronor it asked for', () => {
+  const SOLD = { '2611': -199.95, '3001': -799.8 }
+  // 400 comes first. What 1510 has then is the open amount, and the 0,25 when the issue booked them there.
+  const CASES: Array<[name: string, issue: (c: Company) => Promise<{ id: string }>, open: number, on1510: number, settled: Record<string, number>]> = [
+    ['999,75 issued at 1 000', (c) => issued(c, TEN_HOURS), 599.75, 600, { ...SOLD, '3740': -0.25 }],
+    ['1 000,40 issued at 1 000', (c) => issued(c, ROUNDED_DOWN), 600.4, 600, { '2611': -200.08, '3001': -800.32, '3740': 0.4 }],
+    ['999,75 issued at the exact total', sentExact, 599.75, 599.75, { ...SOLD, '3740': -0.25 }],
+  ]
+
+  async function fourHundredPaid(issue: (typeof CASES)[number][1]) {
+    const c = await company()
+    const { id } = await issue(c)
+    await payByBank(c, id, 400)
+    return { c, id }
+  }
+
+  describe.each(CASES)('%s', (_name, issue, open, on1510, settled) => {
+    it.each(Object.keys(PAY_THE_REST))('marked as paid %s', async (door) => {
+      const { c, id } = await fourHundredPaid(issue)
+      expect(await invoice(id)).toMatchObject({ status: 'partially_paid', remaining: open })
+      expect(await owed(c)).toEqual(both(on1510))
+      await PAY_THE_REST[door]!(c, id)
+      expect(await invoice(id)).toMatchObject({ status: 'paid', remaining: 0 })
+      expect(await owed(c)).toEqual(both(0))
+      expect(await ledger(c)).toEqual({ '1930': 1000, ...settled })
+    })
+
+    it('a bank row of the 600 that is asked for', async () => {
+      const { c, id } = await fourHundredPaid(issue)
+      await payByBank(c, id, 600)
+      expect(await invoice(id)).toMatchObject({ status: 'paid', remaining: 0 })
+      expect(await owed(c)).toEqual(both(0))
+      expect(await ledger(c)).toEqual({ '1930': 1000, ...settled })
+    })
   })
 })
 

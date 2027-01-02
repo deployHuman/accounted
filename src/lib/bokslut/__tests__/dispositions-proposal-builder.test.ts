@@ -100,12 +100,17 @@ function supabaseFor(period: { period_start: string; period_end: string; is_clos
   }
   settingsBuilder.select.mockReturnValue(settingsBuilder)
   settingsBuilder.eq.mockReturnValue(settingsBuilder)
+  // No INK2 inputs saved: no gåva, no share sale answers.
+  const inputsBuilder = { select: vi.fn(), eq: vi.fn(), maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }) }
+  inputsBuilder.select.mockReturnValue(inputsBuilder)
+  inputsBuilder.eq.mockReturnValue(inputsBuilder)
   return {
     // companies is the canonical fallback resolveCompanyEntityType reads
     // when the settings hint is not a known form; it answers the same.
-    from: vi.fn((table: string) =>
-      table === 'company_settings' || table === 'companies' ? settingsBuilder : periodBuilder,
-    ),
+    from: vi.fn((table: string) => {
+      if (table === 'ink2_declaration_inputs') return inputsBuilder
+      return table === 'company_settings' || table === 'companies' ? settingsBuilder : periodBuilder
+    }),
   } as unknown as SupabaseClient
 }
 
@@ -174,6 +179,12 @@ describe('buildDispositionsProposal: the prior-year deficit reminder (INK2S 4.14
       const proposal = await buildDispositionsProposal(supabase, 'company-1', 'period-1')
       expect(reminded((proposal as { warnings?: string[] }).warnings)).toBe(true)
     }
+  })
+
+  it('says that last year was not checked when it could not be read', async () => {
+    vi.mocked(priorYearDeficit).mockResolvedValueOnce('unread')
+    const proposal = await buildDispositionsProposal(supabaseFor({ period_start: '2026-01-01', period_end: '2026-12-31' }), 'company-1', 'period-1')
+    expect((proposal as { warnings?: string[] }).warnings).toContainEqual(expect.stringMatching(/^Kunde inte kontrolleras: .*punkt 4\.14a/))
   })
 
   it('stays quiet when the register has a row for the year', async () => {
